@@ -1,0 +1,12 @@
+#!/bin/sh
+# Run the existing renderer's software path on a CPU-only test host. Debian's
+# ffmpeg may advertise NVENC but not load libcuda until after the first frame.
+# Decline that encoder at process startup so the application itself selects x264.
+for arg do
+    case "$arg" in
+        h264_nvenc|hevc_nvenc)
+            echo 'CPU test profile: no NVENC device' >&2
+            exit 1 ;;
+    esac
+done
+exec "$OVERLAY_SYSTEM_FFMPEG" "$@"

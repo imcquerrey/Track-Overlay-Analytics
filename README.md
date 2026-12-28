@@ -12,13 +12,13 @@ This repository includes two named 100-second 4K sample sessions so rendering an
 - Lateral and longitudinal G-force
 - Current, previous, and session-best lap timing
 - Configurable running virtual splits
-- GPS track map with a smoothed position marker
+- GPS track map with a timestamped position marker and an explicit warning for unavailable fixes
 - Source-resolution rendering with synchronized audio
 - NVIDIA NVENC encoding with a `libx264` fallback
 
 ## Requirements
 
-- Python 3.11 or newer
+- Python 3.12 or newer (the pinned NumPy version requires 3.12+)
 - FFmpeg and `ffprobe` available on `PATH`
 - The Python packages pinned in `requirements.txt`
 
@@ -37,7 +37,7 @@ On Windows, activate the environment with:
 .venv\Scripts\Activate.ps1
 ```
 
-FFmpeg is a separate system dependency and is not installed by `pip`. Verify both executables before rendering:
+Install FFmpeg separately and verify both executables before rendering.
 
 ```bash
 ffmpeg -version
@@ -54,7 +54,7 @@ ffprobe -version
 | `GX010056.csv` | Second named telemetry fixture |
 | `session_20251220_093244_grange_v3.csv` | RaceChrono GPS and lap-session export shared by the fixtures |
 | `dataMarks.txt` | Per-session trim and synchronization anchors |
-| `newMain.py` | Executable render pipeline and stateful minimap/split logic |
+| `newMain.py` | Executable render pipeline and virtual-split logic |
 | `track_overlay/` | Shared configuration, parsing, math, media, telemetry, and drawing modules |
 
 The media files are large because they retain the 3840x2160 source resolution and audio needed to exercise the real decode, overlay, and encode pipeline.
@@ -70,6 +70,8 @@ python newMain.py
 ```
 
 It writes `GX010055Final.mp4`. Rendered `*Final.mp4` files and FFmpeg error logs are ignored by Git.
+
+Before starting a render, the program tests the requested NVENC encoder with one frame at the output resolution. If it is unavailable, FFmpeg uses libx264. When the FFmpeg build supports the `addroi` filter, the compressed software encode gives the lap and G-force digits a larger share of the existing bitrate to keep them legible.
 
 The default compressed-output profile preserves the source resolution while targeting a 7 Mbit/s H.264 video stream and 128 kbit/s AAC audio. Set `COMPRESS_OUTPUT = False` in the user configuration section to use the alternative quality-oriented encoder configuration.
 
@@ -90,9 +92,15 @@ GX010056|0:00|1:40|0:20.400|4:04.560|900
 
 Keep synchronization anchors tied to a clearly identifiable event visible in the video and present in the telemetry log. The shared RaceChrono filename and the rendering, minimap, virtual-split, temperature, compression, and UI-scale options are configured in `track_overlay/settings.py`.
 
+## Reading the GPS map
+
+The white line follows a complete lap from the matched video window when available. Low-speed corners stay on the course. For a partial route the renderer draws the measured sections without joining gaps. The red dot follows the interpolated phone coordinates, including pit entry, reversals and stops. The display fits both the course and the vehicle path in the same viewport.
+
+When the receiver loses coverage or the car is moving while the phone position stays fixed, **GPS UNAVAILABLE** replaces the dot. The bundled drive has one such interval at about 1.07–11.85 seconds. The marker resumes with reliable position data. The phone log limits the accuracy of the path between fixes.
+
 ## Code structure
 
-`newMain.py` remains the executable entry point and intentionally retains the stateful render loop, minimap tracking, virtual-split state, and FFmpeg encoder lifecycle. The supporting `track_overlay` package separates the reusable concerns that feed that loop:
+`newMain.py` remains the executable entry point and intentionally retains the render loop, virtual-split state and FFmpeg encoder lifecycle. The supporting `track_overlay` package separates the reusable concerns that feed that loop:
 
 | Module | Responsibility |
 | --- | --- |
@@ -102,11 +110,23 @@ Keep synchronization anchors tied to a clearly identifiable event visible in the
 | `telemetry.py` | Channel selection, numeric scaling, and unit conversion |
 | `drawing.py` | Text caching, compositing primitives, gauges, and dashboard layout |
 | `tires.py` | Tire temperature/pressure conversion and drawing |
-| `video_io.py` | `ffprobe` metadata and raw FFmpeg frame decoding |
+| `video_io.py` | `ffprobe` metadata, an encoder probe and raw FFmpeg frame decoding |
 | `racechrono.py` | RaceChrono GPS, speed, lap, and acceleration loading |
-| `math_utils.py` | FFT synchronization and minimap polyline projection math |
+| `math_utils.py` | FFT synchronization and split projection math |
+| `minimap.py` | GPS validity, viewport, track outline and position marker |
 
 The current baseline still renders only `NUMS[0]`. Moving mutable render state behind a per-session execution boundary and processing the complete `NUMS` list remain future work.
+
+## Regression tests
+
+Run both commands from the repository root on Linux. The second command renders the bundled sample in a temporary directory, checks the encoded video and audio, and saves the output in a fresh report directory.
+
+```bash
+python -m unittest discover -s tests -v
+python -m tests.check_render --render --save-video --report ../audit/fresh
+```
+
+The [test guide](tests/README.md) covers offline Docker runs, the source GPS warning, measurement tolerances and a test that injects faults into a copy of a passing MP4.
 
 ## Short test renders
 

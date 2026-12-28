@@ -1,0 +1,21 @@
+# Prepare track-overlay-deps:local from tests/Dockerfile before disconnecting.
+FROM track-overlay-deps:local
+WORKDIR /workspace
+
+COPY --chmod=0644 requirements.txt ./
+RUN python -c 'from pathlib import Path; assert Path("requirements.txt").read_bytes() == Path("/opt/overlay/requirements.txt").read_bytes(), "Refresh the dependency image"' \
+    && python -m pip check
+
+COPY --chmod=0644 GX010055.mp4 GX010056.mp4 GX010055.csv GX010056.csv session_20251220_093244_grange_v3.csv dataMarks.txt ./
+COPY --chmod=0755 newMain.py ./
+COPY --chmod=0644 track_overlay/*.py track_overlay/
+COPY --chmod=0644 tests/*.py tests/
+COPY --chmod=0644 tests/overlay_audit/*.py tests/overlay_audit/
+COPY --chmod=0755 tests/cpu/ffmpeg tests/cpu/
+# Numeric COPY modes can also apply to the destination directories.
+RUN chmod 0755 track_overlay tests tests/overlay_audit tests/cpu \
+    && python -m compileall -q newMain.py track_overlay tests && ffmpeg -version && ffprobe -version
+USER 65534:65534
+RUN python -m unittest discover -s tests
+
+CMD ["python", "-m", "unittest", "discover", "-s", "tests", "-v"]

@@ -1,0 +1,13 @@
+**
+!requirements.txt
+!newMain.py
+!dataMarks.txt
+!GX010055.csv
+!GX010055.mp4
+!GX010056.csv
+!GX010056.mp4
+!session_20251220_093244_grange_v3.csv
+!track_overlay/*.py
+!tests/*.py
+!tests/overlay_audit/*.py
+!tests/cpu/ffmpeg

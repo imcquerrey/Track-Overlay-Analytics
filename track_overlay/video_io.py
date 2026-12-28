@@ -1,4 +1,4 @@
-"""Video metadata probing and raw-frame decoding."""
+"""Video metadata probing, encoder checks and raw-frame decoding."""
 
 import json
 import shutil
@@ -37,6 +37,21 @@ def probe_video_props(path):
         }
     except Exception:
         return None
+
+
+def can_encode_frame(ffmpeg, width, height, fps, options, log):
+    """Some FFmpeg builds advertise NVENC but open the GPU only on the first frame."""
+    command = [
+        ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error",
+        "-f", "lavfi", "-i", f"color=size={width}x{height}:rate={fps:.9f}",
+        "-frames:v", "1", "-an", *options, "-f", "null", "-",
+    ]
+    try:
+        result = subprocess.run(command, stdout=subprocess.DEVNULL, stderr=log, timeout=15, check=False)
+        return result.returncode == 0
+    except subprocess.TimeoutExpired:
+        log.write(b"Video encoder probe timed out.\n")
+        return False
 
 
 def start_ffmpeg_frame_reader(video_in: str, W: int, H: int, fps: float, start_s: float):

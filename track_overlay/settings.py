@@ -42,23 +42,10 @@ COMPRESS_X264_PRESET = "medium"
 
 # --- Minimap ---
 
-# --- Minimap dot smoothing (pixel-space) ---
-# max dot movement per frame in minimap pixels (prevents teleports)
-MINIMAP_DOT_MAX_PX_STEP = 8.0
-MINIMAP_DOT_MIN_PX_STEP = 0.0  # set to ~0.8 if you want to avoid subpixel 'stalls'
-MINIMAP_DOT_SMOOTH_ALPHA = 0.25
-MINIMAP_DOT_STALL_EPS_PX = 0.15
-
 MINIMAP_ENABLE = True
 MINIMAP_POS = "topleft"  # topleft / topright / bottomleft / bottomright
 
-# Minimap dot stability (prevents rare "teleport" snaps at hairpins / S-F)
-# Smaller SEARCH_WINDOW_SEGS reduces the chance of snapping to a nearby parallel segment.
-# segments to search around last known segment (circular)
-MINIMAP_DOT_SEARCH_WINDOW_SEGS = 90
-MINIMAP_DOT_MAX_JUMP_M = 25.0  # hard gate: max meters the dot may move in one frame
-# gate on along-track progress step (0..1), cyclic (higher = more permissive)
-MINIMAP_DOT_MAX_STEP_PROG = 0.06
+# Anti-jump settings for the virtual split projection
 # hard cap on cross-track jump (m) to prevent parallel-segment flips
 MINIMAP_MAX_LATERAL_JUMP_M = 1.5
 MINIMAP_CONFIRM_STREAK = 6  # frames required to accept a large lateral move

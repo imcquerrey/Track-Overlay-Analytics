@@ -1,6 +1,5 @@
 """RaceChrono CSV loading."""
 
-import re
 import numpy as np
 import pandas as pd
 
@@ -29,18 +28,21 @@ def _load_racechrono_csv(path):
     if speed_col is None:
         raise SystemExit("RaceChrono CSV missing speed column.")
 
-    def col_or_none(name):
-        return name if name in df.columns else None
+    def values(name):
+        if name not in df:
+            return np.full(len(df), np.nan)
+        return pd.to_numeric(df[name], errors="coerce").to_numpy(dtype=np.float64)
 
     out = {
-        "t_unix": pd.to_numeric(df["timestamp_num"], errors="coerce").to_numpy(dtype=np.float64),
-        "speed_mph": pd.to_numeric(df[speed_col], errors="coerce").to_numpy(dtype=np.float64) * RACECHRONO_MPS_TO_MPH,
-        "lap_number": pd.to_numeric(df.get("lap_number", np.nan), errors="coerce").to_numpy(dtype=np.float64),
-        "lat_g": pd.to_numeric(df.get("lateral_acc", np.nan), errors="coerce").to_numpy(dtype=np.float64),
-        "lon_g": pd.to_numeric(df.get("longitudinal_acc", np.nan), errors="coerce").to_numpy(dtype=np.float64),
-        # GPS position (if present in export)
-        "gps_lat": pd.to_numeric(df.get("latitude", np.nan), errors="coerce").to_numpy(dtype=np.float64),
-        "gps_lon": pd.to_numeric(df.get("longitude", np.nan), errors="coerce").to_numpy(dtype=np.float64),
+        "t_unix": values("timestamp_num"),
+        "speed_mph": values(speed_col) * RACECHRONO_MPS_TO_MPH,
+        # GPS receiver speed is separate from the calculated synchronization channel.
+        "gps_speed_mps": values("speed"),
+        "lap_number": values("lap_number"),
+        "lat_g": values("lateral_acc"),
+        "lon_g": values("longitudinal_acc"),
+        "gps_lat": values("latitude"),
+        "gps_lon": values("longitude"),
     }
     # Basic cleanup
     m = np.isfinite(out["t_unix"]) & np.isfinite(out["speed_mph"])

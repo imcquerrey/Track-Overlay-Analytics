@@ -12,14 +12,15 @@ from track_overlay.drawing import (
 )
 from track_overlay.data_marks import load_data_marks
 from track_overlay.math_utils import (
-    _match_speed_window_fft, _next_pow2, _project_point_to_polyline_m,
-    _project_point_to_polyline_windowed_m, _resample_interp, _unwrap_near, _zscore,
+    _match_speed_window_fft, _next_pow2,
+    _project_point_to_polyline_windowed_m, _resample_interp, _zscore,
 )
+from track_overlay.minimap import build_minimap
 from track_overlay.racechrono import _load_racechrono_csv
 from track_overlay.telemetry import detect_scale, kelvin_to_f, kpa_to_psi, pick, psi_abs_to_psig, series_num
 from track_overlay.timecode import _fmt_laptime, _fmt_mmss_mmm, _mmss_or_ss_to_s, _mmss_to_s, time_to_seconds
 from track_overlay.tires import draw_tire_icon, draw_tires, tire_temp_to_color
-from track_overlay.video_io import probe_video_props, start_ffmpeg_frame_reader
+from track_overlay.video_io import can_encode_frame, probe_video_props, start_ffmpeg_frame_reader
 
 from track_overlay.settings import *
 
@@ -609,20 +610,9 @@ lap_lon = lap_data["lon_g"]
 lap_gps_lat = lap_data.get("gps_lat", None)
 lap_gps_lon = lap_data.get("gps_lon", None)
 
-# -------------------- Minimap (GPS) --------------------
-# Start/finish alignment tweak (use if split line doesn't match true start/finish)
-MINIMAP_SF_SHIFT_M = -12.95  # +meters: move drawn start/finish line forward along travel; -meters moves it backward
-MINIMAP_W_BASE = 240  # base pixels at UI_SCALE=1.0
-MINIMAP_H_BASE = 240
-MINIMAP_MARGIN_BASE = 18
-MINIMAP_PAD_BASE = 10
-MINIMAP_TRACK_THICKNESS_BASE = 2
-MINIMAP_SF_THICKNESS_BASE = 1  # thinner start/finish marker
-MINIMAP_SF_HALF_LEN_PX = 10  # half-length (px @ UI_SCALE=1) of the start/finish marker
-MINIMAP_DOT_R_BASE = 4
-
-# Track-line cleanup knobs
-# Goal: draw ONE clean "centerline-ish" loop and ignore pit-lane / out-and-back / paddock lines.
+# Virtual splits retain the existing filtered reference line and sector origin.
+# The visible course and marker are built separately from the synchronized fixes.
+MINIMAP_SF_SHIFT_M = -12.95
 MINIMAP_MIN_SPEED_MPH = 25.0  # ignore very slow GPS points (pit/grid/paddock)
 MINIMAP_DBSCAN_EPS_M = 8.0  # clustering radius in meters (separates pit lane if it's offset enough)
 MINIMAP_DBSCAN_MIN_SAMPLES = 60  # minimum points to form a cluster
@@ -632,21 +622,17 @@ MINIMAP_SMOOTH_WINDOW = 5  # moving-average window (odd integer recommended)
 # Shape control
 MINIMAP_CORNER_SMOOTH_ITERS = 2  # Chaikin smoothing iterations (corners less sharp)
 MINIMAP_JUMP_THRESH_M = 18.0  # remove big discontinuities/blips (meters)
-MINIMAP_SNAP_DOT_TO_LINE = True  # forces red dot to sit on the drawn track line
 
-# Pre-render static minimap background + track polyline (fast per-frame)
-_minimap_base = None
-_minimap_transform = None  # (lon0, lat0, cos_lat0, x_min, y_min, s, pad, w, h)
-_minimap_centerline_m = None  # Nx2 meters polyline (same coordinate space as transform)
-_minimap_centerline_px = None  # Nx2 pixels polyline
+_split_origin = None
+_split_centerline_m = None
 
 
-def _build_minimap_base():
-    global _minimap_base, _minimap_transform, _minimap_centerline_m, _minimap_centerline_px
+def _build_split_centerline():
+    global _split_origin, _split_centerline_m
     if not MINIMAP_ENABLE:
         return
     if lap_gps_lat is None or lap_gps_lon is None:
-        print("Minimap: GPS latitude/longitude not found in RaceChrono CSV -> disabled.")
+        print("Split reference: GPS latitude/longitude not found in RaceChrono CSV -> disabled.")
         return
 
     lat_raw = np.asarray(lap_gps_lat, dtype=np.float64)
@@ -659,7 +645,7 @@ def _build_minimap_base():
     m &= np.isfinite(ln_raw) & (ln_raw >= 1)
 
     if int(np.sum(m)) < 200:
-        print("Minimap: not enough valid GPS samples after filtering -> disabled.")
+        print("Split reference: not enough valid GPS samples after filtering -> disabled.")
         return
 
     lat = lat_raw[m]
@@ -689,7 +675,7 @@ def _build_minimap_base():
         main_mask = np.ones_like(x_m, dtype=bool)
 
     if int(np.sum(main_mask)) < 200:
-        print("Minimap: clustering removed too many points -> disabled.")
+        print("Split reference: clustering removed too many points -> disabled.")
         return
 
     x_m = x_m[main_mask]
@@ -869,76 +855,8 @@ def _build_minimap_base():
             if idx != 0:
                 pts_m = np.roll(pts_m, -idx, axis=0)
 
-    # Bounds for transform
-    x = pts_m[:, 0]
-    y = pts_m[:, 1]
-    x_min, x_max = float(np.nanmin(x)), float(np.nanmax(x))
-    y_min, y_max = float(np.nanmin(y)), float(np.nanmax(y))
-    if (x_max - x_min) < 1e-6 or (y_max - y_min) < 1e-6:
-        print("Minimap: degenerate GPS bounds -> disabled.")
-        return
-
-    w = int(round(MINIMAP_W_BASE * UI_SCALE))
-    h = int(round(MINIMAP_H_BASE * UI_SCALE))
-    pad = int(round(MINIMAP_PAD_BASE * UI_SCALE))
-
-    dx = x_max - x_min
-    dy = y_max - y_min
-    s = min((w - 2 * pad) / dx, (h - 2 * pad) / dy)
-
-    # Center the whole map in the square (letterbox/pillarbox as needed)
-    content_w = dx * s
-    content_h = dy * s
-    x_off = (w - content_w) * 0.5
-    y_off = (h - content_h) * 0.5
-
-    def to_px(xv, yv):
-        px = int(round(x_off + (xv - x_min) * s))
-        py = int(round(h - y_off - (yv - y_min) * s))
-        return px, py
-
-    pts_px = np.array([to_px(float(xi), float(yi)) for xi, yi in zip(x, y)], dtype=np.int32)
-
-    base = np.zeros((h, w, 3), dtype=np.uint8)
-    cv2.rectangle(base, (0, 0), (w - 1, h - 1), (20, 20, 20), thickness=-1)
-    cv2.rectangle(base, (0, 0), (w - 1, h - 1), (80, 80, 80), thickness=max(1, int(round(UI_SCALE))))
-
-    thick = max(1, int(round(MINIMAP_TRACK_THICKNESS_BASE * UI_SCALE)))
-    cv2.polylines(base, [pts_px.reshape((-1, 1, 2))], isClosed=True, color=(255, 255, 255),
-                  thickness=thick, lineType=cv2.LINE_AA)
-
-    # Start/finish marker: drawn across the racing line at the start point.
-    # Robust to MINIMAP_SF_SHIFT_M roll producing duplicate/flat segments.
-    # Length is controlled via MINIMAP_SF_HALF_LEN_PX (half-length in px @ UI_SCALE=1).
-    if len(pts_px) >= 2:
-        p0 = pts_px[0].astype(np.float64)
-
-        # Find a forward direction (skip duplicates near the rolled start).
-        dir_vec = None
-        for k in range(1, min(50, len(pts_px))):
-            d = (pts_px[k].astype(np.float64) - p0)
-            n = float(np.hypot(d[0], d[1]))
-            if n > 1e-6:
-                dir_vec = d / n
-                break
-
-        if dir_vec is not None:
-            perp = np.array([-dir_vec[1], dir_vec[0]], dtype=np.float64)
-            half_len_px = float(MINIMAP_SF_HALF_LEN_PX) * float(UI_SCALE)
-            if DEBUG_PRINTS:
-                print(f"Minimap SF: half_len_px={half_len_px:.1f} (base={MINIMAP_SF_HALF_LEN_PX}), UI_SCALE={UI_SCALE:.2f}")
-
-            a = (p0 - perp * half_len_px).astype(np.int32)
-            b = (p0 + perp * half_len_px).astype(np.int32)
-
-            sf_th = max(1, int(round(MINIMAP_SF_THICKNESS_BASE * UI_SCALE)))
-            cv2.line(base, tuple(a), tuple(b), (0, 0, 0), thickness=sf_th + 2, lineType=cv2.LINE_AA)
-            cv2.line(base, tuple(a), tuple(b), (255, 255, 255), thickness=sf_th, lineType=cv2.LINE_AA)
-
-    _minimap_base = base
-    _minimap_transform = (lon0, lat0, cos_lat0, x_min, y_min, s, x_off, y_off, w, h)
-    _minimap_centerline_m = pts_m
-    _minimap_centerline_px = pts_px
+    _split_origin = (lon0, lat0, cos_lat0)
+    _split_centerline_m = pts_m
     _build_centerline_progress()
 
 
@@ -954,7 +872,7 @@ _split_center_prog = None  # per-centerline point progress 0..1
 _split_ready = False  # True only after we observe at least one completed lap during rendering
 _split_render_start_unix = None  # unix time (RaceChrono domain) at first rendered frame
 
-# --- Progress / dot anti-jump state ---
+# --- Split progress anti-jump state ---
 _prog_last = np.nan
 _prog_last_unix = np.nan
 _prog_last_xy_m = None  # last accepted projected XY (meters) for cross-track jump gating
@@ -964,13 +882,7 @@ _prog_last_accept = True  # whether last GPS projection was accepted (not reject
 _prog_pending_p = None
 _prog_pending_xy_m = None
 _prog_pending_count = 0
-_dot_hint_seg = None
-_dot_last_proj_m = None
 
-_dot_last_px = None
-_dot_smooth_px = None
-_dot_last_dir_px = (1.0, 0.0)
-_dot_last_prog = None
 # --- Virtual splits ---
 
 # Current-lap split state (resets each lap/segment)
@@ -1100,7 +1012,7 @@ def _filter_running_rel_p(rel_p: float, speed_mps: float, dt_s: float) -> float:
     return p_f
 
 
-# For robust progress estimation, we project GPS onto the minimap centerline polyline and track a local
+# For robust progress estimation, we project GPS onto the split centerline polyline and track a local
 # window around the previous best segment to avoid snapping to the wrong nearby section at hairpins.
 _split_center_cum_m = None
 _split_center_seglen_m = None
@@ -1110,14 +1022,14 @@ _prog_hint_seg = None  # previous best segment index for windowed projection (0.
 
 def _build_centerline_progress():
     global _split_center_prog, _split_center_cum_m, _split_center_seglen_m, _split_center_total_m, _prog_hint_seg
-    if _minimap_centerline_m is None or len(_minimap_centerline_m) < 2:
+    if _split_centerline_m is None or len(_split_centerline_m) < 2:
         _split_center_prog = None
         _split_center_cum_m = None
         _split_center_seglen_m = None
         _split_center_total_m = None
         _prog_hint_seg = None
         return
-    pts = np.asarray(_minimap_centerline_m, dtype=np.float64)
+    pts = np.asarray(_split_centerline_m, dtype=np.float64)
     seg = pts[1:] - pts[:-1]
     seglen = np.sqrt(np.sum(seg * seg, axis=1))
     cum = np.concatenate([[0.0], np.cumsum(seglen)])
@@ -1130,7 +1042,7 @@ def _build_centerline_progress():
 
 
 def _progress_from_gps(lat_deg, lon_deg, t_unix=None, speed_mps=None):
-    """Return filtered progress in [0,1) by projecting GPS onto the minimap centerline.
+    """Return filtered progress in [0,1) by projecting GPS onto the split centerline.
 
     When t_unix is provided (runtime), this applies a simple anti-jump gate so progress doesn't
     snap across the track (hairpins/close proximity sections).
@@ -1139,11 +1051,11 @@ def _progress_from_gps(lat_deg, lon_deg, t_unix=None, speed_mps=None):
 
     if not (np.isfinite(lat_deg) and np.isfinite(lon_deg)):
         return np.nan
-    if (_minimap_transform is None) or (_minimap_centerline_m is None) or (_split_center_cum_m is None) or (
+    if (_split_origin is None) or (_split_centerline_m is None) or (_split_center_cum_m is None) or (
             _split_center_total_m is None):
         return np.nan
 
-    lon0, lat0, cos_lat0, x_min, y_min, s, x_off, y_off, w, h = _minimap_transform
+    lon0, lat0, cos_lat0 = _split_origin
     x = (float(lon_deg) - lon0) * 111320.0 * cos_lat0
     y = (float(lat_deg) - lat0) * 110540.0
 
@@ -1155,7 +1067,7 @@ def _progress_from_gps(lat_deg, lon_deg, t_unix=None, speed_mps=None):
         # Convert last progress to a segment index hint.
         last_dist_m = float(_prog_last) * float(_split_center_total_m)
         seg_hint_use = int(np.searchsorted(_split_center_cum_m, last_dist_m, side='right') - 1)
-        seg_hint_use = int(np.clip(seg_hint_use, 0, len(_minimap_centerline_m) - 2))
+        seg_hint_use = int(np.clip(seg_hint_use, 0, len(_split_centerline_m) - 2))
 
         # Dynamic window: based on distance we could have traveled since last sample.
         if (speed_mps is None) or (not np.isfinite(speed_mps)):
@@ -1169,7 +1081,7 @@ def _progress_from_gps(lat_deg, lon_deg, t_unix=None, speed_mps=None):
         seglen_typ = max(0.5, seglen_typ)
         win = int(np.clip(max_dist_m / seglen_typ, 25, 90))
 
-    proj, seg_idx, t = _project_point_to_polyline_windowed_m((x, y), _minimap_centerline_m,
+    proj, seg_idx, t = _project_point_to_polyline_windowed_m((x, y), _split_centerline_m,
                                                              seg_hint=seg_hint_use, window=win)
     # Only advance the hint if we accept this sample.
     cand_hint = seg_idx
@@ -1199,9 +1111,9 @@ def _progress_from_gps(lat_deg, lon_deg, t_unix=None, speed_mps=None):
                 try:
                     last_dist_m = float(_prog_last) * float(_split_center_total_m)
                     seg = int(np.searchsorted(_split_center_cum_m, last_dist_m, side='right') - 1)
-                    seg = int(np.clip(seg, 0, len(_minimap_centerline_m) - 2))
-                    pA = _minimap_centerline_m[seg]
-                    pB = _minimap_centerline_m[seg + 1]
+                    seg = int(np.clip(seg, 0, len(_split_centerline_m) - 2))
+                    pA = _split_centerline_m[seg]
+                    pB = _split_centerline_m[seg + 1]
                     tx = float(pB[0] - pA[0])
                     ty = float(pB[1] - pA[1])
                     tn = float(math.hypot(tx, ty))
@@ -1307,282 +1219,6 @@ def _progress_from_gps(lat_deg, lon_deg, t_unix=None, speed_mps=None):
     return float(prog)
 
 
-# --- Minimap dot: RaceChrono-only progress with short predictive hold ---
-# Uses RaceChrono GPS projection for progress (same basis as reference lap), but when GPS projection is temporarily rejected
-# (close-parallel flips, multipath), it will predict forward briefly using speed to avoid a visible freeze, while clamping
-# how far it can run ahead.
-MINIMAP_USE_RACECHRONO_ONLY = True
-MINIMAP_RC_HOLD_PREDICT_S = 0.60   # seconds to allow prediction after last accepted GPS projection
-MINIMAP_RC_MAX_AHEAD_M = 8.0       # max distance dot may run ahead of last accepted GPS position during hold
-MINIMAP_RC_BLEND_ALPHA = 0.35      # blend toward GPS when accepted (0..1)
-MINIMAP_RC_MAX_BACKSTEP_FRAC = 0.0015  # allow tiny backstep (fraction of lap) to reduce jitter; larger backsteps rejected
-MINIMAP_RC_MAX_FWD_FRAC_PER_S = 0.20   # limit forward progress change rate (fraction of lap per second) for dot stability
-
-_minimap_rc_last_accept_p = np.nan
-_minimap_rc_last_accept_unix = np.nan
-_minimap_rc_disp_p = np.nan
-# --- Fused progress (RaceChrono GPS + Haltech speed dead-reckon) ---
-# This is designed for hairpins/close-parallel sections where GPS projection can "flip" to a nearby segment for 1-2 frames,
-# causing split delta spikes and minimap dot freezes/jumps.
-FUSED_UNDERREPORT_SPEED = 1.00  # 1.0 = no intentional drift; rely on GPS blend for correction
-FUSED_GPS_BLEND_ALPHA = 0.18  # 0..1, how strongly to pull prediction toward GPS when GPS is sane
-FUSED_MAX_PULLBACK_FRAC = 0.0015  # never pull back more than this (fraction of lap), else ignore GPS
-FUSED_MAX_SNAP_FWD_FRAC = 0.003  # limit how far ahead GPS can snap us in one update (fraction of lap)
-# --- GPS sanity gating (prevents early teleports to wrong nearby segment) ---
-FUSED_GPS_SANE_WINDOW_FRAC = 0.003  # GPS must be within this fraction of lap from prediction to be trusted
-FUSED_GPS_SANE_STREAK = 3  # consecutive sane samples required before GPS blending resumes (lower = less lag after SF)
-
-# --- Centerline enable gating (minimap handoff) ---
-FUSED_CENTERLINE_ENABLE_WINDOW_FRAC = 0.0012  # must be within this fraction of lap to enable centerline drawing
-FUSED_CENTERLINE_ENABLE_STREAK = 15  # consecutive samples required to enable centerline drawing
-
-FUSED_REQUIRE_GPS_LOCK_S = 2.0  # seconds of sane GPS progress change required before enabling dead-reckon
-FUSED_LOCK_MIN_SPEED_MPS = 3.0  # require at least this speed while locking (filters pit creep)
-FUSED_LOCK_MIN_DP_FRAC = 0.00035  # minimum progress change per sample to count as "moving" while locking
-
-# After GPS lock is achieved, ignore GPS for this many seconds and advance only by speed prediction.
-# Prevents early on-track segment flips (teleports) while GPS/projection stabilizes.
-FUSED_POSTLOCK_IGNORE_GPS_S = 6.0
-
-_fused_prog = None
-_fused_unix = None
-
-_fused_gps_sane_count = 0
-_fused_centerline_ok_count = 0
-_fused_locked = False
-_fused_lock_t0 = None
-_fused_last_gps_p = None
-
-
-def _progress_fused(lat_deg, lon_deg, t_unix=None, speed_mps=None):
-    """Progress estimator in [0,1). Uses speed dead-reckon only AFTER a short GPS lock period.
-    Lock prevents wrong initial position / pit creep. After lock, GPS is blended forward-only (no pullbacks).
-    """
-    global _fused_prog, _fused_unix, _fused_locked, _fused_lock_t0, _fused_last_gps_p, _fused_gps_sane_count, _fused_centerline_ok_count
-
-    # If no valid timebase, fall back to GPS-only.
-    if (t_unix is None) or (not np.isfinite(t_unix)):
-        p = _progress_from_gps(lat_deg, lon_deg, t_unix=t_unix, speed_mps=speed_mps)
-        return float(p % 1.0) if np.isfinite(p) else 0.0
-
-    t_unix = float(t_unix)
-    spd = float(speed_mps) if (speed_mps is not None and np.isfinite(speed_mps)) else 0.0
-
-    gps_p = _progress_from_gps(lat_deg, lon_deg, t_unix=t_unix, speed_mps=speed_mps)
-    gps_ok = np.isfinite(gps_p)
-    gps_p = float(gps_p % 1.0) if gps_ok else None
-
-    # Seed from first valid GPS progress (or 0).
-    if _fused_prog is None or _fused_unix is None:
-        _fused_prog = float(gps_p) if gps_ok else 0.0
-        _fused_unix = t_unix
-        _fused_locked = False
-        _fused_lock_t0 = None
-        _fused_last_gps_p = float(gps_p) if gps_ok else None
-        return float(_fused_prog)
-
-    # --- Locking phase: stay glued to GPS until it is clearly moving on-track ---
-    if not _fused_locked:
-        moving = False
-        if gps_ok and (spd >= float(FUSED_LOCK_MIN_SPEED_MPS)) and (_fused_last_gps_p is not None):
-            prev = float(_fused_last_gps_p)
-            cur_u = _unwrap_near(float(gps_p), prev)
-            dp = abs(cur_u - prev)
-            if dp >= float(FUSED_LOCK_MIN_DP_FRAC):
-                moving = True
-
-        if moving:
-            if _fused_lock_t0 is None:
-                _fused_lock_t0 = t_unix
-            elif (t_unix - float(_fused_lock_t0)) >= float(FUSED_REQUIRE_GPS_LOCK_S):
-                _fused_locked = True
-        else:
-            _fused_lock_t0 = None
-
-        if gps_ok:
-            _fused_prog = float(gps_p)
-            _fused_last_gps_p = float(gps_p)
-        _fused_unix = t_unix
-        _fused_centerline_ok_count = 0
-        return float(_fused_prog)
-
-    # --- Locked phase: dead-reckon forward, blend GPS forward-only ---
-    dt = max(0.0, t_unix - float(_fused_unix))
-    _fused_unix = t_unix
-
-    # Predict forward using speed (slightly under-reported)
-    step = (spd * dt) / float(_split_center_total_m) if _split_center_total_m > 1e-9 else 0.0
-    step *= float(FUSED_UNDERREPORT_SPEED)
-    pred = float((_fused_prog + step) % 1.0)
-
-    # After lock: for a short window, ignore GPS and use speed-only prediction.
-    # This avoids early teleports from GPS projection flipping to a nearby segment.
-    if _fused_locked and (_fused_lock_t0 is not None):
-        if (t_unix - _fused_lock_t0) < float(FUSED_POSTLOCK_IGNORE_GPS_S):
-            _fused_prog = pred
-            return float(_fused_prog)
-
-    if not gps_ok:
-        _fused_prog = pred
-        return float(_fused_prog)
-
-    gps_u = _unwrap_near(float(gps_p), pred)
-
-    # GPS sanity gating: only trust GPS when it is close to our speed-based prediction for several samples.
-    d_pred = abs(gps_u - pred)
-    if d_pred <= float(FUSED_GPS_SANE_WINDOW_FRAC):
-        _fused_gps_sane_count += 1
-    else:
-        _fused_gps_sane_count = 0
-
-    # Separate (stricter/longer) streak used to ENABLE centerline mapping in the minimap.
-    if d_pred <= float(FUSED_CENTERLINE_ENABLE_WINDOW_FRAC):
-        _fused_centerline_ok_count += 1
-    else:
-        _fused_centerline_ok_count = 0
-
-    if _fused_gps_sane_count < int(FUSED_GPS_SANE_STREAK):
-        _fused_prog = pred
-        return float(_fused_prog)
-
-    max_pullback = float(FUSED_MAX_PULLBACK_FRAC)
-    max_snap_fwd = float(FUSED_MAX_SNAP_FWD_FRAC)
-
-    # Never let GPS pull us backward significantly (hairpin flip). Ignore if so.
-    if gps_u < (pred - max_pullback):
-        _fused_prog = pred
-        _fused_last_gps_p = float(gps_p)
-        return float(_fused_prog)
-
-    # Limit forward snap in one update
-    gps_u = min(gps_u, pred + max_snap_fwd)
-
-    a = float(FUSED_GPS_BLEND_ALPHA)
-    fused = pred + a * (gps_u - pred)
-    _fused_prog = float(fused % 1.0)
-    _fused_last_gps_p = float(gps_p)
-    return float(_fused_prog)
-
-
-def _progress_minimap_rc_hold(lat_deg, lon_deg, t_unix, speed_mps):
-    """Progress used for minimap dot.
-    If MINIMAP_USE_RACECHRONO_ONLY is True, use RaceChrono GPS projection with anti-jump gates,
-    but predict forward briefly when GPS projection is rejected to avoid visible freezes.
-    """
-    global _minimap_rc_last_accept_p, _minimap_rc_last_accept_unix, _minimap_rc_disp_p, _minimap_rc_last_accept_u, _minimap_rc_disp_u
-
-    if (t_unix is None) or (not np.isfinite(t_unix)):
-        return np.nan
-
-    # If not RC-only, fall back to fused progress (legacy behavior).
-    if not MINIMAP_USE_RACECHRONO_ONLY:
-        return _progress_fused(lat_deg, lon_deg, t_unix=t_unix, speed_mps=speed_mps)
-
-    # Compute GPS-only projected progress with anti-jump/XY gates. _prog_last_accept tells whether it was accepted.
-    p_gps = _progress_from_gps(lat_deg, lon_deg, t_unix=t_unix, speed_mps=speed_mps)
-    gps_ok = bool(_prog_last_accept) and np.isfinite(p_gps)
-
-    if (not np.isfinite(_minimap_rc_disp_p)) or (not np.isfinite(_minimap_rc_last_accept_unix)) or (not np.isfinite(_minimap_rc_disp_u)) or (not np.isfinite(_minimap_rc_last_accept_u)):
-        # Initialize state on first valid sample
-        if np.isfinite(p_gps):
-            _minimap_rc_disp_p = float(p_gps)
-            _minimap_rc_last_accept_p = float(p_gps) if gps_ok else np.nan
-            _minimap_rc_last_accept_unix = float(t_unix)
-            _minimap_rc_last_accept_u = float(p_gps) if gps_ok else float(p_gps)
-            _minimap_rc_disp_u = float(p_gps)
-            return float(_minimap_rc_disp_p)
-        return np.nan
-
-    dt = float(t_unix - float(_minimap_rc_last_accept_unix if gps_ok else _minimap_rc_last_accept_unix))
-    dt = max(0.0, min(dt, 1.0))
-
-    lap_len_m = float(_split_center_total_m) if (_split_center_total_m and np.isfinite(_split_center_total_m) and _split_center_total_m > 0) else 1.0
-
-    # --- unwrap candidate progress to avoid 1-frame wrap blips ---
-    def _unwrap_prog(cand_p_wrapped, last_u, exp_fwd_frac):
-        if (last_u is None) or (not np.isfinite(last_u)) or (not np.isfinite(cand_p_wrapped)):
-            return float(cand_p_wrapped)
-        base = math.floor(last_u)
-        target = last_u + max(0.0, float(exp_fwd_frac))
-        best_u = None
-        best_err = 1e18
-        for k in (-1, 0, 1):
-            u = float(cand_p_wrapped) + base + k
-            err = abs(u - target)
-            if err < best_err:
-                best_err = err
-                best_u = u
-        # prevent big backward jumps
-        if best_u < last_u - 0.05:
-            best_u = last_u - 0.05
-        return float(best_u)
-    max_ahead_frac = float(MINIMAP_RC_MAX_AHEAD_M) / lap_len_m
-
-    def shortest_delta(a, b):
-        return ((a - b + 0.5) % 1.0) - 0.5
-    exp_fwd_frac = 0.0
-    if (speed_mps is not None) and np.isfinite(speed_mps) and (lap_len_m > 1e-3):
-        exp_fwd_frac = float(speed_mps) * float(dt) / float(lap_len_m)
-
-    if gps_ok:
-        cand_u = _unwrap_prog(float(p_gps), _minimap_rc_last_accept_u, exp_fwd_frac)
-
-        # Blend display toward candidate (unwrapped), with stability constraints.
-        if not np.isfinite(_minimap_rc_disp_u):
-            _minimap_rc_disp_u = float(cand_u)
-        d = float(cand_u - float(_minimap_rc_disp_u))
-
-        # allow tiny backstep; clamp large backsteps
-        if d < -float(MINIMAP_RC_MAX_BACKSTEP_FRAC):
-            d = -float(MINIMAP_RC_MAX_BACKSTEP_FRAC)
-
-        # limit forward rate
-        max_fwd = float(MINIMAP_RC_MAX_FWD_FRAC_PER_S) * max(1e-3, float(dt))
-        if d > max_fwd:
-            d = max_fwd
-
-        # low-pass blend
-        alpha = float(MINIMAP_RC_BLEND_ALPHA)
-        _minimap_rc_disp_u = float(_minimap_rc_disp_u) + alpha * d
-
-        # update accept state
-        _minimap_rc_last_accept_u = float(cand_u)
-        _minimap_rc_last_accept_p = float(p_gps)
-        _minimap_rc_last_accept_unix = float(t_unix)
-
-        _minimap_rc_disp_p = float(_minimap_rc_disp_u % 1.0)
-        return float(_minimap_rc_disp_p)
-
-    age = float(t_unix - float(_minimap_rc_last_accept_unix))
-    if age <= float(MINIMAP_RC_HOLD_PREDICT_S):
-        if (speed_mps is None) or (not np.isfinite(speed_mps)):
-            speed_eff = 0.0
-        else:
-            speed_eff = float(np.clip(speed_mps, 0.0, 120.0))
-        step_u = 0.0
-        if lap_len_m > 1e-3:
-            step_u = (speed_eff * dt) / lap_len_m
-        step_u = float(np.clip(step_u, 0.0, float(MINIMAP_RC_MAX_FWD_FRAC_PER_S) * max(1e-3, dt)))
-
-        if np.isfinite(_minimap_rc_disp_u):
-            pred_u = float(_minimap_rc_disp_u + step_u)
-        else:
-            pred_u = float(_minimap_rc_last_accept_u + step_u) if np.isfinite(_minimap_rc_last_accept_u) else float(step_u)
-
-        # clamp so we don't run too far ahead of last accepted GPS progress (in meters -> progress)
-        if np.isfinite(_minimap_rc_last_accept_u):
-            max_ahead_u = float(max_ahead_frac)
-            if pred_u > float(_minimap_rc_last_accept_u) + max_ahead_u:
-                pred_u = float(_minimap_rc_last_accept_u) + max_ahead_u
-
-        _minimap_rc_disp_u = float(pred_u)
-        _minimap_rc_disp_p = float(_minimap_rc_disp_u % 1.0)
-        return float(_minimap_rc_disp_p)
-
-    # Too stale: hold last display progress
-    return float(_minimap_rc_disp_p)
-
-
 def _slice_lap_samples(t0, t1):
     # returns indices in lap_t for [t0, t1]
     i0 = int(np.searchsorted(lap_t, t0, side="left"))
@@ -1643,215 +1279,7 @@ def _make_split_reference(t0, t1):
     _split_ref_prog, _split_ref_time = ref_p, ref_t
 
 
-def _minimap_dot_xy(lat_deg, lon_deg):
-    """Return pixel coords for the minimap dot.
-    Uses a windowed projection with hysteresis so the dot doesn't jump to nearby track sections.
-    """
-    global _dot_hint_seg, _dot_last_proj_m, _dot_last_prog, _dot_last_px, _dot_smooth_px, _dot_last_dir_px
-    if _minimap_transform is None:
-        return None
-    lon0, lat0, cos_lat0, x_min, y_min, s, x_off, y_off, w, h = _minimap_transform
-    if not (np.isfinite(lat_deg) and np.isfinite(lon_deg)):
-        return None
-
-    # Convert current GPS to meters in the same coordinate space as the polyline
-    x = (float(lon_deg) - lon0) * 111320.0 * cos_lat0
-    y = (float(lat_deg) - lat0) * 110540.0
-
-    if MINIMAP_SNAP_DOT_TO_LINE and (_minimap_centerline_m is not None) and (len(_minimap_centerline_m) >= 2):
-        # Windowed search around the last good segment to prevent snapping to a nearby part of the track.
-        proj, seg_idx, t = _project_point_to_polyline_windowed_m((x, y), _minimap_centerline_m, seg_hint=_dot_hint_seg,
-                                                                 window=180)
-
-        # Hard gate: if the projection moved an implausible distance in one frame, freeze the dot (prevents visible jumps).
-        # Also gate on along-track progress to avoid snapping across close-by track segments (hairpins / S-F).
-        if _dot_last_proj_m is not None:
-            d = float(np.hypot(proj[0] - _dot_last_proj_m[0], proj[1] - _dot_last_proj_m[1]))
-            # Along-track progress gating (cyclic)
-            prog_ok = True
-            try:
-                if (_split_center_cum_m is not None) and (_split_center_seglen_m is not None) and (
-                        _split_center_total_m is not None):
-                    prog_new = float((_split_center_cum_m[seg_idx] + float(t) * _split_center_seglen_m[
-                        seg_idx]) / _split_center_total_m)
-                else:
-                    prog_new = None
-            except Exception:
-                prog_new = None
-
-            if prog_new is not None and _dot_last_prog is not None:
-                dp = abs(prog_new - float(_dot_last_prog))
-                dp = min(dp, 1.0 - dp)  # cyclic distance
-                if dp > float(MINIMAP_DOT_MAX_STEP_PROG):
-                    prog_ok = False
-
-            if (d > float(MINIMAP_DOT_MAX_JUMP_M)) or (not prog_ok):
-                # Instead of freezing the dot (stop-then-jump), move toward the new projection by a clamped step
-                # AND commit that intermediate position so subsequent rejected samples continue moving smoothly.
-                try:
-                    dx = float(proj[0] - _dot_last_proj_m[0])
-                    dy = float(proj[1] - _dot_last_proj_m[1])
-                    dist = float(np.hypot(dx, dy))
-                    if dist > 1e-6:
-                        step = min(dist, float(MINIMAP_DOT_MAX_JUMP_M))
-                        proj = (_dot_last_proj_m[0] + dx / dist * step,
-                                _dot_last_proj_m[1] + dy / dist * step)
-                    else:
-                        proj = _dot_last_proj_m
-                except Exception:
-                    proj = _dot_last_proj_m
-
-                # Commit the clamped step so the dot doesn't "pause" on consecutive rejected samples.
-                _dot_last_proj_m = proj
-                # Keep hint/prog unchanged on rejected samples to avoid snapping to a nearby segment.
-            else:
-                _dot_last_proj_m = proj
-                _dot_hint_seg = seg_idx
-                _dot_last_prog = prog_new if prog_new is not None else _dot_last_prog
-        else:
-            _dot_last_proj_m = proj
-            _dot_hint_seg = seg_idx
-            try:
-                if (_split_center_cum_m is not None) and (_split_center_seglen_m is not None) and (
-                        _split_center_total_m is not None):
-                    _dot_last_prog = float((_split_center_cum_m[seg_idx] + float(t) * _split_center_seglen_m[
-                        seg_idx]) / _split_center_total_m)
-            except Exception:
-                pass
-
-        x, y = float(proj[0]), float(proj[1])
-
-    px = int(round(x_off + (x - x_min) * s))
-    py = int(round(h - y_off - (y - y_min) * s))
-    px = int(np.clip(px, 0, w - 1))
-    py = int(np.clip(py, 0, h - 1))
-    # --- pixel-space clamp + smoothing (prevents teleports, reduces jitter, avoids stall shake) ---
-    _x = float(px)
-    _y = float(py)
-
-    if _dot_last_px is None:
-        _dot_last_px = (_x, _y)
-        _dot_smooth_px = (_x, _y)
-        return (int(round(_x)), int(round(_y)))
-
-    dx = _x - float(_dot_last_px[0])
-    dy = _y - float(_dot_last_px[1])
-    dist = float((dx * dx + dy * dy) ** 0.5)
-
-    max_step = float(MINIMAP_DOT_MAX_PX_STEP)
-    if dist > max_step and dist > 1e-6:
-        _x = float(_dot_last_px[0]) + dx / dist * max_step
-        _y = float(_dot_last_px[1]) + dy / dist * max_step
-        dx = _x - float(_dot_last_px[0])
-        dy = _y - float(_dot_last_px[1])
-        dist = float((dx * dx + dy * dy) ** 0.5)
-
-    # Track last direction; if we are effectively stalled, optionally nudge along it
-    if dist > float(MINIMAP_DOT_STALL_EPS_PX):
-        _dot_last_dir_px = (dx / dist, dy / dist)
-    elif float(MINIMAP_DOT_MIN_PX_STEP) > 0.0:
-        _x = float(_dot_last_px[0]) + float(_dot_last_dir_px[0]) * float(MINIMAP_DOT_MIN_PX_STEP)
-        _y = float(_dot_last_px[1]) + float(_dot_last_dir_px[1]) * float(MINIMAP_DOT_MIN_PX_STEP)
-
-    # Low-pass filter to suppress 1px "shake"
-    if _dot_smooth_px is None:
-        _dot_smooth_px = (_x, _y)
-    else:
-        a = float(MINIMAP_DOT_SMOOTH_ALPHA)
-        _dot_smooth_px = (float(_dot_smooth_px[0]) + a * (_x - float(_dot_smooth_px[0])),
-                          float(_dot_smooth_px[1]) + a * (_y - float(_dot_smooth_px[1])))
-
-    _dot_last_px = (_x, _y)
-    return (int(round(_dot_smooth_px[0])), int(round(_dot_smooth_px[1])))
-    dx = _x - float(_dot_last_px[0])
-    dy = _y - float(_dot_last_px[1])
-    dist = (dx * dx + dy * dy) ** 0.5
-
-    max_step = float(MINIMAP_DOT_MAX_PX_STEP)
-    if dist > max_step and dist > 1e-6:
-        _x = float(_dot_last_px[0]) + dx / dist * max_step
-        _y = float(_dot_last_px[1]) + dy / dist * max_step
-    elif float(MINIMAP_DOT_MIN_PX_STEP) > 0.0 and dist < float(MINIMAP_DOT_MIN_PX_STEP) and dist > 1e-6:
-        # optional: nudge to avoid apparent pixel "stalls"
-        _x = float(_dot_last_px[0]) + dx / dist * float(MINIMAP_DOT_MIN_PX_STEP)
-        _y = float(_dot_last_px[1]) + dy / dist * float(MINIMAP_DOT_MIN_PX_STEP)
-
-    _dot_last_px = (_x, _y)
-    return (int(round(_x)), int(round(_y)))
-
-
-def draw_minimap(frame, cur_lat_deg, cur_lon_deg, t_unix=None, speed_mps=None):
-    if _minimap_base is None:
-        return
-    h, w = _minimap_base.shape[:2]
-    margin = int(round(MINIMAP_MARGIN_BASE * UI_SCALE))
-    # Anchor minimap based on MINIMAP_POS
-    pos = (MINIMAP_POS or 'topleft').lower()
-    if pos not in ('topleft', 'topright', 'bottomleft', 'bottomright'):
-        pos = 'topleft'
-    if 'right' in pos:
-        x0 = W - w - margin
-    else:
-        x0 = margin
-    if 'bottom' in pos:
-        y0 = H - h - margin
-    else:
-        y0 = margin
-    if y0 + h > frame.shape[0] or x0 + w > frame.shape[1]:
-        return
-
-    roi = frame[y0:y0 + h, x0:x0 + w]
-    cv2.addWeighted(roi, 0.35, _minimap_base, 0.65, 0.0, dst=roi)
-
-    pt = None
-
-    global _minimap_centerline_active
-    try:
-
-        prog = _progress_minimap_rc_hold(cur_lat_deg, cur_lon_deg, t_unix=t_unix, speed_mps=speed_mps)
-
-        if (not _fused_locked) or (_fused_centerline_ok_count < int(FUSED_CENTERLINE_ENABLE_STREAK)):
-            _minimap_centerline_active = False
-            prog = None
-
-    except Exception:
-
-        prog = None
-
-    if prog is not None and np.isfinite(prog) and (_minimap_centerline_px is not None) and (
-            len(_minimap_centerline_px) > 1):
-
-        idx_f = float(prog % 1.0) * (len(_minimap_centerline_px) - 1)
-
-        i0 = int(np.floor(idx_f))
-
-        i1 = min(i0 + 1, len(_minimap_centerline_px) - 1)
-
-        tt = idx_f - i0
-
-        x0, y0 = float(_minimap_centerline_px[i0][0]), float(_minimap_centerline_px[i0][1])
-
-        x1, y1 = float(_minimap_centerline_px[i1][0]), float(_minimap_centerline_px[i1][1])
-
-        pt = (x0 + (x1 - x0) * tt, y0 + (y1 - y0) * tt)
-        # First frame we switch to centerline mapping: reset dot state so it doesn't "teleport"
-        if not _minimap_centerline_active:
-            _minimap_centerline_active = True
-            _dot_last_px = (float(pt[0]), float(pt[1]))
-            _dot_smooth_px = (float(pt[0]), float(pt[1]))
-
-    if pt is None:
-        pt = _minimap_dot_xy(cur_lat_deg, cur_lon_deg)
-    if pt is None:
-        return
-    r = max(2, int(round(MINIMAP_DOT_R_BASE * UI_SCALE)))
-    # OpenCV expects integer pixel centers
-    pt_i = (int(round(pt[0])), int(round(pt[1])))
-    cv2.circle(roi, pt_i, r + 1, (0, 0, 0), thickness=-1, lineType=cv2.LINE_AA)
-    cv2.circle(roi, pt_i, r, (0, 0, 255), thickness=-1, lineType=cv2.LINE_AA)
-
-
-_build_minimap_base()
+_build_split_centerline()
 
 # Video time window in Haltech samples
 VIDEO_DUR_S = (max_frames / fps) if (max_frames and fps) else 0.0
@@ -2074,16 +1502,10 @@ NVENC_AQ = "0"  # disables spatial/temporal AQ
 FFMPEG_FASTSTART = True  # moov atom at front (better for streaming)
 
 
-def _start_ffmpeg(encoder: str):
+def _start_ffmpeg(encoder: str, log_f):
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         raise SystemExit("ffmpeg not found on PATH. Install it (e.g. winget install Gyan.FFmpeg).")
-
-    try:
-        open(FFMPEG_LOG, "wb").close()
-    except Exception:
-        pass
-    log_f = open(FFMPEG_LOG, "ab")
 
     # --- Audio: sample-accurate trim via filter (fixes the "audio delayed" issue) ---
     # These are already computed earlier in your script:
@@ -2140,6 +1562,7 @@ def _start_ffmpeg(encoder: str):
     except Exception:
         _gop = 30
 
+    video_options_start = len(cmd)
     if encoder == "nvenc":
         if COMPRESS_OUTPUT:
             cmd += [
@@ -2174,6 +1597,18 @@ def _start_ffmpeg(encoder: str):
             cmd += ["-profile:v", "high"]
     else:
         if COMPRESS_OUTPUT:
+            # At a capped bitrate, small changes in the gray lap and G-force
+            # digits can disappear between frames. Give the lower-left panels
+            # more of the existing budget, with padding at the selected UI scale.
+            panel_width = min(W, S(760))
+            panel_height = min(H, S(232))
+            roi = (f"format=yuv420p,addroi=x=0:y={H - panel_height}:"
+                   f"w={panel_width}:h={panel_height}:qoffset=-1/6")
+            # Custom FFmpeg builds may omit addroi. Keep plain x264 available.
+            if can_encode_frame(ffmpeg, W, H, fps, ["-vf", roi, "-c:v", "libx264"], log_f):
+                cmd += ["-vf", roi]
+            else:
+                print("Panel quality filter unavailable. Using standard libx264 settings.")
             cmd += [
                 "-c:v", "libx264",
                 "-preset", COMPRESS_X264_PRESET,
@@ -2192,6 +1627,9 @@ def _start_ffmpeg(encoder: str):
     # Video format
     cmd += ["-pix_fmt", "yuv420p"]
 
+    if encoder == "nvenc" and not can_encode_frame(ffmpeg, W, H, fps, cmd[video_options_start:], log_f):
+        return None
+
     # Audio: re-encode when filtered (required); otherwise you can still copy
     if use_audio_filter or COMPRESS_OUTPUT:
         audio_bitrate = COMPRESS_AUDIO_BITRATE if COMPRESS_OUTPUT else "192k"
@@ -2205,26 +1643,21 @@ def _start_ffmpeg(encoder: str):
     cmd += [VIDEO_OUT]
 
     p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=log_f, bufsize=0)
-    return p, cmd, log_f
+    return p, cmd
 
 
 def open_writer_with_fallback():
-    p, cmd, log_f = _start_ffmpeg("nvenc")
-    time.sleep(0.25)
-    if p.poll() is not None:
-        try:
-            log_f.flush()
-        except Exception:
-            pass
-        try:
-            log_f.close()
-        except Exception:
-            pass
-        print("\nNVENC failed (driver too old / unsupported). Falling back to libx264 CPU encoding.")
-        print("See ffmpeg_error.log for details from the NVENC attempt.")
-        p2, cmd2, log_f2 = _start_ffmpeg("x264")
-        return p2, cmd2, log_f2, "x264"
-    return p, cmd, log_f, ("hevc_nvenc" if USE_HEVC else "h264_nvenc")
+    log_f = open(FFMPEG_LOG, "wb")
+    try:
+        writer = _start_ffmpeg("nvenc", log_f)
+        if writer is not None:
+            codec = "hevc_nvenc" if USE_HEVC and not COMPRESS_OUTPUT else "h264_nvenc"
+            return *writer, log_f, codec
+        print("NVENC unavailable. Falling back to libx264 CPU encoding. See ffmpeg_error.log.")
+        return *_start_ffmpeg("x264", log_f), log_f, "x264"
+    except BaseException:
+        log_f.close()
+        raise
 
 
 ffmpeg_proc, ffmpeg_cmd, ffmpeg_log_f, encoder_used = open_writer_with_fallback()
@@ -2294,6 +1727,13 @@ if FAST_RENDER:
 else:
     _TEXT_EVERY_N = 1
     _lap_text_cache = None
+
+minimap = None
+if MINIMAP_ENABLE:
+    # Sample the same time axis as lap_at_time, independent of the channel cache.
+    map_times = MAIN_START_S + np.arange(max_frames) / fps
+    map_speed = np.interp(map_times, t_log, CACHE_SERIES["speed"]) / SCALE["speed"] / 3.6
+    minimap = build_minimap(lap_data, map_times + LAP_SYNC_OFFSET, map_speed, UI_SCALE)
 
 i = 0
 print("Starting render loop...")
@@ -2535,7 +1975,11 @@ while True:
 
     draw_lap_panel(frame, lap_time_s, prev_lap_s, sess_best_s, split_s, lat_g, lon_g,
                    txt_cache=_lap_text_cache if FAST_RENDER else None)
-    draw_minimap(frame, gps_lat_deg, gps_lon_deg, t_unix=t_sample, speed_mps=speed_mps_now)
+    if minimap is not None:
+        # Keep the split projection's segment hint current for the next frame.
+        # A rejected projection must never suppress or move the GPS marker.
+        _progress_from_gps(gps_lat_deg, gps_lon_deg, t_unix=t_sample, speed_mps=speed_mps_now)
+        minimap.draw(frame, i, MINIMAP_POS)
 
     # Write frame to ffmpeg stdin (must be contiguous bytes)
     frame_bytes = memoryview(np.ascontiguousarray(frame)).cast("B")
