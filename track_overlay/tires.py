@@ -67,7 +67,7 @@ def tire_temp_to_color(temp_f, axle="front"):
 
 def draw_tire_icon(frame, cx, cy, w, h, fill_bgr, psi_text):
     x1, y1 = int(cx - w / 2), int(cy - h / 2)
-    x2, y2 = int(cx + w / 2), int(cy + h / 2)
+    x2, y2 = x1 + w - 1, y1 + h - 1
     rect_fill(frame, x1, y1, x2, y2, fill_bgr)
     rect_outline(frame, x1, y1, x2, y2, (255, 255, 255), 1)
     # w/h already scaled; don't scale inset again

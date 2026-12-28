@@ -7,6 +7,17 @@ import subprocess
 import numpy as np
 
 
+def output_dimensions(width, height, target_height):
+    """Fit the source to an even H.264 frame without upscaling or cropping."""
+    if width < 2 or height < 2:
+        raise ValueError("Could not determine the camera frame size")
+    if target_height not in (720, 1080, None):
+        raise ValueError("OUTPUT_HEIGHT must be 720, 1080 or None")
+    out_h = min(height, target_height or height) // 2 * 2
+    out_w = max(2, min(width // 2, round(width * out_h / (2 * height))) * 2)
+    return out_w, out_h
+
+
 def probe_video_props(path):
     ffprobe = shutil.which("ffprobe")
     if not ffprobe:
@@ -54,33 +65,38 @@ def can_encode_frame(ffmpeg, width, height, fps, options, log):
         return False
 
 
-def start_ffmpeg_frame_reader(video_in: str, W: int, H: int, fps: float, start_s: float):
+def start_ffmpeg_frame_reader(video_in: str, W: int, H: int, fps: float, start_s: float,
+                              max_frames: int | None = None):
     """Decode frames with ffmpeg and stream raw BGR24 frames to Python (faster/more reliable than OpenCV on Windows)."""
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         raise SystemExit(
             "ffmpeg not found on PATH. Install it (e.g. winget install Gyan.FFmpeg).")
 
-    # -ss before -i for fast seek; good enough for overlay work
+    # Resize in the decoder before BGR crosses the pipe. Both the dashboard
+    # and the encoder then work directly at the final frame dimensions.
     cmd = [
         ffmpeg, "-hide_banner", "-loglevel", "error",
         "-ss", f"{start_s:.6f}",
         "-i", video_in,
         "-map", "0:v:0",
         "-an", "-sn", "-dn",
-        "-vf", f"fps={fps:.9f}",
+        "-filter_threads", "4",
+        "-vf", f"fps={fps:.9f},scale={W}:{H}:flags=area",
+        *(["-frames:v", str(max_frames)] if max_frames is not None else []),
         "-pix_fmt", "bgr24",
+        "-threads:v", "1",
         "-f", "rawvideo",
         "pipe:1",
     ]
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE,
-                         stderr=subprocess.DEVNULL, bufsize=10 ** 7)
-    frame_bytes = int(W) * int(H) * 3
+                         stderr=subprocess.DEVNULL, bufsize=64 * 1024)
 
     def read_frame():
-        buf = p.stdout.read(frame_bytes)
-        if not buf or len(buf) < frame_bytes:
+        # Read into writable storage, avoiding a second full-frame copy.
+        frame = np.empty((H, W, 3), dtype=np.uint8)
+        if p.stdout.readinto(frame) != frame.nbytes:
             return None
-        return np.frombuffer(buf, dtype=np.uint8).reshape((H, W, 3)).copy()
+        return frame
 
     return p, read_frame

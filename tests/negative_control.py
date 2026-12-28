@@ -8,6 +8,8 @@ import tempfile
 from pathlib import Path
 
 from .check_render import ROOT
+from .overlay_audit.layout import LAYOUTS, Box
+from .overlay_audit.media import probe
 from .overlay_audit.results import Ledger, begin_report
 from .overlay_audit.verify import verify
 
@@ -15,21 +17,30 @@ from .overlay_audit.verify import verify
 def damage(source, directory, nvenc):
     # Take small patches from single donor frames before starting the re-encode.
     # This avoids buffering 78 seconds of 4K footage in an FFmpeg split filter.
+    height = probe(source)["resolution"][1]
+    layout = LAYOUTS[height]
+    # The right dashboard spans the tachometer and both colored bars. Erase
+    # a course segment and the tiny speed decimal separately from the holds.
+    dashboard, gap, decimal = {
+        2160: (Box(2660, 1550, 1152, 582), Box(222, 92, 128, 48), Box(3397, 1754, 15, 22)),
+        1080: (Box(1132, 674, 772, 392), Box(148, 62, 86, 32), Box(1625, 816, 6, 5)),
+        720: (Box(690, 412, 578, 296), Box(112, 46, 64, 24), Box(1060, 522, 4, 4)),
+    }[height]
     patches = [
-        # donor time,  width, height, x,    y,    on,     off
-        (49.99, 1920, 720, 960, 780, 50.00, 50.65),  # hold the road
-        (59.90, 330, 50, 36, 1826, 60.00, 60.65),  # hold the clock
-        (75.00, 1152, 582, 2660, 1550, 76.02, 76.95),  # full throttle across a lift
-        (78.00, 360, 360, 26, 26, 78.02, 79.09),  # pin the dot
-        (75.00, 448, 230, 688, 1840, 78.02, 79.09),  # steady G through a corner
-        (85.20, 148, 128, 3168, 1856, 86.00, 86.50),  # miss a gear shift
+        # donor time, region, on, off
+        (49.99, layout.road, 50.00, 50.65),  # hold the road
+        (59.90, layout.lap, 60.00, 60.65),  # hold the clock
+        (75.00, dashboard, 76.02, 76.95),  # full throttle across a lift
+        (78.00, layout.minimap, 78.02, 79.09),  # pin the dot
+        (75.00, layout.g_panel, 78.02, 79.09),  # steady G through a corner
+        (85.20, layout.gear, 86.00, 86.50),  # miss a gear shift
     ]
     result = directory / "injected-defects.mp4"
     base = ["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-n", "-threads", "5"]
     command = [*base, "-i", str(source)]
     filters = []
     previous = "0:v:0"
-    for i, (donor, w, h, x, y, start, end) in enumerate(patches, 1):
+    for i, (donor, box, start, end) in enumerate(patches, 1):
         patch = directory / f"donor-{i}.png"
         sp.run(
             [
@@ -41,7 +52,7 @@ def damage(source, directory, nvenc):
                 "-frames:v",
                 "1",
                 "-vf",
-                f"crop={w}:{h}:{x}:{y}",
+                box.crop(),
                 "-threads:v",
                 "1",
                 str(patch),
@@ -49,13 +60,15 @@ def damage(source, directory, nvenc):
             check=True,
         )
         command.extend(["-i", str(patch)])
-        filters.append(f"[{previous}][{i}:v]overlay={x}:{y}:enable='between(t,{start},{end})'[v{i}]")
+        filters.append(
+            f"[{previous}][{i}:v]overlay={box.x}:{box.y}:enable='between(t,{start},{end})'[v{i}]"
+        )
         previous = f"v{i}"
     filters.append(
-        f"[{previous}]drawbox=x=222:y=92:w=128:h=48:color=black:t=fill:"
-        "enable='between(t,32,32.5)',"
-        "drawbox=x=3397:y=1754:w=15:h=22:color=black:t=fill:"
-        "enable='between(t,45,45.5)'[extra]"
+        f"[{previous}]drawbox=x={gap.x}:y={gap.y}:w={gap.w}:h={gap.h}:"
+        "color=black:t=fill:enable='between(t,32,32.5)',"
+        f"drawbox=x={decimal.x}:y={decimal.y}:w={decimal.w}:h={decimal.h}:"
+        "color=black:t=fill:enable='between(t,45,45.5)'[extra]"
     )
     previous = "extra"
     codec = (

@@ -9,6 +9,7 @@ import numpy as np
 from . import media
 from .acoustics import check_audio
 from .display import accelerations, bars, dashboard, gear_number, read_lap, vertical_bar
+from .layout import LAYOUTS
 from .motion import check_map
 from .reference import COUNT, ECU_ZERO, RC_ZERO, TIMES, Reference, digest, reference
 from .results import Ledger
@@ -59,8 +60,8 @@ def compare_scenes(log, actual, source):
     )
 
 
-def check_clock(log, images, laps):
-    seconds, residual = read_lap(images)
+def check_clock(log, images, laps, height=2160):
+    seconds, residual = read_lap(images, height)
     elapsed = TIMES - np.r_[0.0, laps][np.searchsorted(laps, TIMES, side="right")]
     error = abs(seconds - elapsed)
     log.columns.update(shown_lap_s=seconds, rc_lap_s=elapsed)
@@ -77,9 +78,9 @@ def check_clock(log, images, laps):
     )
 
 
-def check_g_force(log, frames, ref):
+def check_g_force(log, frames, ref, height=2160):
     """Missing lateral data must be marked, while real readings match the phone."""
-    observations = accelerations(frames.g_text)
+    observations = accelerations(frames.g_text, height)
     total = np.hypot(ref.lateral_g, ref.longitudinal_g)
     for name, source in (
         ("lateral", ref.lateral_g),
@@ -101,9 +102,9 @@ def check_g_force(log, frames, ref):
                 "peak_error_g": np.max(delta[np.isfinite(delta)], initial=0.0),
             },
         )
-    # The ring spans 77 pixels per 1.8 g. Ignore the unmeasured axis and
+    # The outer ring indicates 1.8 g. Ignore the unmeasured axis and
     # require a readable ball on all frames. Compression may shift its center.
-    shown = frames.g_dot * 1.8 / 77
+    shown = frames.g_dot * 1.8 / LAYOUTS[height].ring[2]
     reference_g = np.column_stack((ref.lateral_g, ref.longitudinal_g))
     error = np.linalg.norm(np.where(np.isfinite(reference_g), shown - reference_g, 0.0), axis=1)
     log.mask(
@@ -114,9 +115,9 @@ def check_g_force(log, frames, ref):
     )
 
 
-def check_dashboard(log, frames, ref: Reference):
-    decoded = dashboard(frames.readouts)
-    decoded["gear"] = gear_number(frames.gear)
+def check_dashboard(log, frames, ref: Reference, height=2160):
+    decoded = dashboard(frames.readouts, height)
+    decoded["gear"] = gear_number(frames.gear, height)
     readings = {name: pair[0] for name, pair in decoded.items()}
     tach, green = bars(frames.green, frames.tachometer)
     for name, values, expected, tolerance, units in [
@@ -155,12 +156,12 @@ def check_dashboard(log, frames, ref: Reference):
         "Neither TPS display can indicate full load while coasting or vice versa",
         {"low_frames": closed.sum(), "high_frames": loaded.sum()},
     )
-    check_clock(log, frames.lap, ref.laps)
-    check_g_force(log, frames, ref)
+    check_clock(log, frames.lap, ref.laps, height)
+    check_g_force(log, frames, ref, height)
     return readings
 
 
-def verify(log: Ledger, root: Path, video: Path, session: str):
+def verify(log: Ledger, root: Path, video: Path, session: str, expected_height=None):
     """Keep observations and expected data separate throughout decoding."""
     source = root / (session + ".mp4")
     log.info.update(
@@ -168,15 +169,17 @@ def verify(log: Ledger, root: Path, video: Path, session: str):
     )
     log.info["output_sha256"] = digest(video)
     ref = reference(root, session)
-    expected = "100 s, one 4K camera and one audio stream, continuous PTS"
+    size = f"{expected_height}p" if expected_height else "720p, 1080p or 2160p"
+    expected = f"100 s, one camera ({size}) and one audio stream, continuous PTS"
     try:
-        header = media.probe(video)
+        header = media.probe(video, expected_height)
     except (ValueError, LookupError, sp.CalledProcessError, ZeroDivisionError) as exc:
         log.check("media.container", False, expected, str(exc))
         raise
     log.check("media.container", True, expected, header)
-    frames = media.decode(video)
-    compare_scenes(log, frames.scene, media.source_scenes(source))
-    readings = check_dashboard(log, frames, ref)
+    height = header["resolution"][1]
+    frames = media.decode(video, height)
+    compare_scenes(log, frames.scene, media.source_scenes(source, height))
+    readings = check_dashboard(log, frames, ref, height)
     check_map(log, frames, ref)
     check_audio(log, media.pcm(source), media.pcm(video), ref, readings["rpm"], readings["throttle"])

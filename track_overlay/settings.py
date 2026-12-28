@@ -14,6 +14,7 @@ CSV_IN = f"{NUM}.csv"  # main telemetry CSV used by the overlay
 # RaceChrono export that contains GPS + lap info
 LAP_CSV_IN = "session_20251220_093244_grange_v3.csv"
 VIDEO_OUT = f"{NUM}Final.mp4"  # output video
+OUTPUT_HEIGHT = 1080  # 720 for faster exports, 1080 for HD, or None for source size
 
 # --- Quick test mode ---
 TEST_RENDER_FIRST_10S = False  # True: render only first TEST_DURATION_S seconds
@@ -31,14 +32,13 @@ AUDIO_TRIM_NUDGE_S = 0.0
 SCRUB_KEYFRAME_EVERY_S = 1.0
 
 # --- Optional small-file output mode ---
-# Keeps the detected input resolution unchanged while using the same capped-
-# bitrate H.264/AAC compression profile used for the standalone compressed clips.
+# Compression is independent of the export resolution.
 COMPRESS_OUTPUT = True
 COMPRESS_VIDEO_BITRATE = "7M"
 COMPRESS_VIDEO_BUFFER_SIZE = "14M"
 COMPRESS_AUDIO_BITRATE = "128k"
 COMPRESS_NVENC_PRESET = "p6"
-COMPRESS_X264_PRESET = "medium"
+COMPRESS_X264_PRESET = "veryfast"
 
 # --- Minimap ---
 
@@ -80,7 +80,7 @@ REAR_TIRE_TEMP_YELLOW_HIGH_F = 155.0
 REAR_TIRE_TEMP_HOT_F = 170.0
 
 # --- Master UI scale ---
-UI_SCALE = 1.5  # 1.0 = original size
+UI_SCALE = 1.5  # Reference size at 4K. The renderer fits the HUD to smaller exports.
 
 DEBUG_PRINTS = False
 

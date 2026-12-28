@@ -1,3 +1,4 @@
+import argparse
 import re
 import time
 import math
@@ -6,8 +7,9 @@ import pandas as pd
 import cv2
 
 from track_overlay.drawing import (
-    LINE_DRAW, FS, S, TH, alpha_blend, draw_bar, draw_center, draw_panel_roi,
-    draw_rpm_bar, draw_tile, draw_tile_fuel, draw_bottom_right, panel_rgba,
+    configure_scale,
+    LINE_DRAW, FS, S, TH, shade_panel, draw_bar, draw_center, draw_panel_roi,
+    draw_rpm_bar, draw_tile, draw_tile_fuel, draw_bottom_right,
     put_text, rect_fill, rect_outline, text_size,
 )
 from track_overlay.data_marks import load_data_marks
@@ -20,9 +22,17 @@ from track_overlay.racechrono import _load_racechrono_csv
 from track_overlay.telemetry import detect_scale, kelvin_to_f, kpa_to_psi, pick, psi_abs_to_psig, series_num
 from track_overlay.timecode import _fmt_laptime, _fmt_mmss_mmm, _mmss_or_ss_to_s, _mmss_to_s, time_to_seconds
 from track_overlay.tires import draw_tire_icon, draw_tires, tire_temp_to_color
-from track_overlay.video_io import can_encode_frame, probe_video_props, start_ffmpeg_frame_reader
+from track_overlay.video_io import can_encode_frame, output_dimensions, probe_video_props, start_ffmpeg_frame_reader
 
 from track_overlay.settings import *
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Render a track-day video with telemetry.")
+    parser.add_argument("--height", choices=["720", "1080", "source"],
+                        help="Maximum export height. Smaller recordings keep their size.")
+    args = parser.parse_args()
+    if args.height:
+        OUTPUT_HEIGHT = None if args.height == "source" else int(args.height)
 
 results = load_data_marks("dataMarks.txt", NUMS)
 
@@ -79,7 +89,7 @@ def draw_lap_panel(frame, lap_time_s, prev_lap_s, sess_best_s, split_s, lat_g, l
     h_time = line_h * 6 + S2(18)  # Lap, Split (running), Prev (previous lap), Sess best, Day best
     y0 = y - h_time
 
-    alpha_blend(frame, panel_rgba(w_time, h_time, alpha=110, shade=0), x, y0)
+    shade_panel(frame, x, y0, w_time, h_time)
     rect_outline(frame, x, y0, x + w_time, y0 + h_time, (255, 255, 255), 1)
 
     lap_txt = f"Lap  {_fmt_laptime(lap_time_s)}"
@@ -155,7 +165,7 @@ def draw_lap_panel(frame, lap_time_s, prev_lap_s, sess_best_s, split_s, lat_g, l
     xg = x + w_time + gap
     yg0 = y - h_g
 
-    alpha_blend(frame, panel_rgba(w_g, h_g, alpha=110, shade=0), xg, yg0)
+    shade_panel(frame, xg, yg0, w_g, h_g)
     rect_outline(frame, xg, yg0, xg + w_g, yg0 + h_g, (255, 255, 255), 1)
 
     # 2D G ring: x = Lat, y = Lon (positive Lon = accel; negative = brake)
@@ -517,6 +527,10 @@ if fps <= 1e-3 or not np.isfinite(fps):
     fps = 60.0  # last resort fallback
 
 total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+cap.release()  # Only FFmpeg decodes the recording.
+source_width, source_height = W, H
+W, H = output_dimensions(W, H, OUTPUT_HEIGHT)
+UI_SCALE = configure_scale(W, H, UI_SCALE)
 
 max_frames = total_frames if total_frames > 0 else 10 ** 12
 if TEST_RENDER_FIRST_10S:
@@ -564,24 +578,9 @@ try:
 except Exception as _e:
     pass
 
-# Seek OpenCV capture to the trimmed start so we don't decode unused leading video.
-if trim_start_s > 0:
-    try:
-        cap.set(cv2.CAP_PROP_POS_MSEC, trim_start_s * 1000.0)
-    except Exception:
-        pass
-
 # ffmpeg audio input trim to match VIDEO_TRIM_* (keeps A/V aligned)
 AUDIO_TRIM_START_S = trim_start_s
 AUDIO_TRIM_DUR_S = None if trim_end_s is None else max(0.0, trim_end_s - trim_start_s)
-
-# Seek to start
-if trim_start_s > 0.0:
-    # OpenCV time seeking can be unreliable for MP4s; seek by frame first, then msec as fallback.
-    start_frame = int(round(trim_start_s * fps))
-    ok_seek = cap.set(cv2.CAP_PROP_POS_FRAMES, start_frame)
-    if not ok_seek:
-        cap.set(cv2.CAP_PROP_POS_MSEC, trim_start_s * 1000.0)
 
 # Compute frames available under trim
 if trim_end_s is not None:
@@ -1662,7 +1661,7 @@ def open_writer_with_fallback():
 
 ffmpeg_proc, ffmpeg_cmd, ffmpeg_log_f, encoder_used = open_writer_with_fallback()
 print(f"Encoder: {encoder_used}")
-print(f"Output: {W}x{H} @ {fps:.3f} fps (matches source as-probed/OpenCV)")
+print(f"Output: {W}x{H} @ {fps:.3f} fps (source {source_width}x{source_height}, UI scale {UI_SCALE:.3f})")
 
 start_time = time.time()
 last_report_time = start_time
@@ -1738,7 +1737,7 @@ if MINIMAP_ENABLE:
 i = 0
 print("Starting render loop...")
 # Decode frames via ffmpeg pipe (much faster + reliable seeking vs OpenCV on Windows)
-ffdec_proc, ff_read_frame = start_ffmpeg_frame_reader(VIDEO_IN, W, H, fps, trim_start_s)
+ffdec_proc, ff_read_frame = start_ffmpeg_frame_reader(VIDEO_IN, W, H, fps, trim_start_s, max_frames)
 
 _first_frame_written = False
 while True:
@@ -1748,8 +1747,6 @@ while True:
     frame = ff_read_frame()
     if frame is None:
         break
-
-        print(f"...working (frame {i})", flush=True)
 
     # Output time starts at 0 at VIDEO_TRIM_START_S
     t_out = i / fps
@@ -2009,7 +2006,8 @@ while True:
 
     i += 1
 
-cap.release()
+ffdec_proc.stdout.close()
+decoder_status = ffdec_proc.wait()
 
 # Close ffmpeg stdin and wait for encode to finish
 try:
@@ -2025,6 +2023,9 @@ except Exception:
 if rc != 0:
     print("\nffmpeg failed. See ffmpeg_error.log for details.")
     raise SystemExit(1)
+
+if decoder_status or i == 0:
+    raise SystemExit(f"Video decoding failed after {i} frames (FFmpeg status {decoder_status}).")
 
 elapsed_total = time.time() - start_time
 print("\nRender complete (with audio).")

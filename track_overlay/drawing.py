@@ -12,6 +12,16 @@ _TEXTSZ = {}
 _PANEL_CACHE = {}
 
 
+def configure_scale(width, height, reference_scale):
+    """Keep small text legible and leave room between the lower panels."""
+    global UI_SCALE
+    # Scale against both axes so 4:3 recordings leave room for the HUD too.
+    available = min(height, width * 9 / 16)
+    native = min(1.5, 0.5 + available / 2160, available / 960)
+    UI_SCALE = native * (reference_scale / 1.5)
+    return UI_SCALE
+
+
 def S(px): return int(round(px * UI_SCALE))
 
 
@@ -92,9 +102,7 @@ def put_text(img, text, org, fontFace, fontScale, color, thickness=1, lineType=L
     p = patch[py0:py1, px0:px1]
     a = alpha[py0:py1, px0:px1]
 
-    mask = a > 0
-    # fast overwrite (opaque text pixels)
-    roi[mask] = p[mask]
+    cv2.copyTo(p, a, dst=roi)
     return img
 
 
@@ -105,6 +113,13 @@ def text_size(txt, font, scale, thickness):
         v = cv2.getTextSize(txt, font, scale, thickness)
         _TEXTSZ[k] = v
     return v
+
+
+def shade_panel(frame, x, y, w, h):
+    """Blend a solid black panel at alpha 110 without copying an RGBA image."""
+    roi = frame[max(0, y):max(0, y + h), max(0, x):max(0, x + w)]
+    if roi.size:
+        cv2.convertScaleAbs(roi, dst=roi, alpha=145 / 255)
 
 
 def alpha_blend(dst, src_rgba, x, y):
@@ -126,12 +141,6 @@ def alpha_blend(dst, src_rgba, x, y):
     src16 = src[..., :3].astype(np.uint16)
     out = (roi16 * inv + src16 * a + 127) // 255
     roi[:] = out.astype(np.uint8)
-    return dst
-    roi = dst[y0:y1, x0:x1].astype(np.float32)
-    src = src_rgba[(y0 - y):(y1 - y), (x0 - x):(x1 - x)].astype(np.float32)
-    a = src[..., 3:4] / 255.0
-    roi = roi * (1 - a) + src[..., :3] * a
-    dst[y0:y1, x0:x1] = roi.astype(np.uint8)
     return dst
 
 
@@ -230,7 +239,7 @@ def draw_rpm_bar(frame, rpm, x, y, w, h, rpm_max=8000, red_start=7000):
 
 
 def draw_center(frame, x, y, w, h, rpm_txt, mph_txt, gear_txt, ign_txt, knock_txt):
-    alpha_blend(frame, panel_rgba(w, h, alpha=110, shade=0), x, y)
+    shade_panel(frame, x, y, w, h)
     rect_outline(frame, x, y, x + w, y + h, (255, 255, 255), 1)
 
     put_text(frame, rpm_txt, (x + S(12), y + S(34)), FONT,
@@ -262,8 +271,8 @@ def draw_center(frame, x, y, w, h, rpm_txt, mph_txt, gear_txt, ign_txt, knock_tx
 
 
 def draw_bottom_right(frame, data, x, y, w, h):
-    alpha_blend(frame, panel_rgba(w, h, alpha=110, shade=0), x, y)
-    rect_outline(frame, x, y, x + w, y + h, (255, 255, 255), 1)
+    shade_panel(frame, x, y, w, h)
+    rect_outline(frame, x, y, x + w - 1, y + h - 1, (255, 255, 255), 1)
     pad = S(10)
     left_w = S(150)
     right_w = S(150)

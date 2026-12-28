@@ -13,7 +13,7 @@ This repository includes two named 100-second 4K sample sessions so rendering an
 - Current, previous, and session-best lap timing
 - Configurable running virtual splits
 - GPS track map with a timestamped position marker and an explicit warning for unavailable fixes
-- Source-resolution rendering with synchronized audio
+- 1080p exports with synchronized audio, plus 720p and original-size options
 - NVIDIA NVENC encoding with a `libx264` fallback
 
 ## Requirements
@@ -73,7 +73,18 @@ It writes `GX010055Final.mp4`. Rendered `*Final.mp4` files and FFmpeg error logs
 
 Before starting a render, the program tests the requested NVENC encoder with one frame at the output resolution. If it is unavailable, FFmpeg uses libx264. When the FFmpeg build supports the `addroi` filter, the compressed software encode gives the lap and G-force digits a larger share of the existing bitrate to keep them legible.
 
-The default compressed-output profile preserves the source resolution while targeting a 7 Mbit/s H.264 video stream and 128 kbit/s AAC audio. Set `COMPRESS_OUTPUT = False` in the user configuration section to use the alternative quality-oriented encoder configuration.
+### Export size
+
+| Command | Output for a 4K GoPro recording |
+| --- | --- |
+| `python newMain.py` | 1920×1080 by default |
+| `python newMain.py --height 720` | 1280×720 for faster reviews |
+| `python newMain.py --height 1080` | 1920×1080 for full HD |
+| `python newMain.py --height source` | Original dimensions |
+
+To change the default, set `OUTPUT_HEIGHT` to `720`, `1080` or `None` in [settings.py](track_overlay/settings.py). FFmpeg scales the camera frame before compositing, preserving its aspect ratio and frame rate. Dimensions are rounded to even values for the encoder. Smaller recordings are never enlarged. The gauges, timing panel, tires and minimap adapt to the available width and height. `UI_SCALE` still controls their size relative to the default layout.
+
+The default compression profile targets 7 Mbit/s H.264 video and 128 kbit/s AAC audio. The CPU fallback uses the `veryfast` preset. Set `COMPRESS_OUTPUT = False` to use the alternative quality-oriented encoder configuration at the selected size.
 
 ## Session configuration
 

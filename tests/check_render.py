@@ -18,7 +18,7 @@ from .overlay_audit.verify import verify
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def render(root, output, report, cpu):
+def render(root, output, report, cpu, height=None):
     """Launch the public script in a clean folder, without overwriting a user's MP4."""
     env = os.environ.copy()
     env["PYTHONDONTWRITEBYTECODE"] = "1"
@@ -38,10 +38,13 @@ def render(root, output, report, cpu):
     ]:
         (output / name).symlink_to(root / name)
     log_file = report / "render.log"
+    command = [sys.executable, "-u", str(root / "newMain.py")]
+    if height is not None:
+        command += ["--height", height]
     try:
         with log_file.open("wb") as handle:
             sp.run(
-                [sys.executable, "-u", str(root / "newMain.py")],
+                command,
                 cwd=output,
                 env=env,
                 stdout=handle,
@@ -58,10 +61,12 @@ def render(root, output, report, cpu):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
     mode = ap.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--video", type=Path, help="Existing default 100-second 4K render")
+    mode.add_argument("--video", type=Path, help="Existing full-length sample render")
     mode.add_argument("--render", action="store_true", help="Render in a temporary working directory")
     ap.add_argument("--session", choices=["GX010055", "GX010056"], default="GX010055")
     ap.add_argument("--cpu", action="store_true", help="Exercise the software encoder with --render")
+    ap.add_argument("--height", choices=["720", "1080", "source"],
+                    help="Select the render profile or require this size for --video")
     ap.add_argument(
         "--save-video", action="store_true", help="Keep the freshly rendered MP4 in --report"
     )
@@ -84,14 +89,17 @@ def main(argv=None):
         with tempfile.TemporaryDirectory(prefix="overlay-audit-") as staging:
             if args.render:
                 print(f"Rendering the stock sample. See {report / 'render.log'}", flush=True)
-                video = render(ROOT, Path(staging), report, args.cpu)
+                video = render(ROOT, Path(staging), report, args.cpu, args.height)
                 if args.save_video:
                     with video.open("rb") as source, (report / video.name).open("xb") as dest:
                         shutil.copyfileobj(source, dest)
             else:
                 video = args.video.resolve()
             print("Auditing camera, audio, GPS and dashboard...", flush=True)
-            verify(log, ROOT, video, args.session)
+            expected_height = {"source": 2160, "1080": 1080, "720": 720}.get(args.height)
+            if args.render and expected_height is None:
+                expected_height = 1080
+            verify(log, ROOT, video, args.session, expected_height=expected_height)
     except (
         OSError,
         ValueError,

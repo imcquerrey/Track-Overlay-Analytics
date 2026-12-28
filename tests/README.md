@@ -1,6 +1,6 @@
 # Track overlay video tests
 
-This suite checks what a viewer sees and hears in the **finished MP4**. It covers the 100-second Grange fixture and the default 3840×2160 dashboard. A passing render has one expected warning about the original phone coordinates during pit exit.
+This suite checks what a viewer sees and hears in the **finished MP4**. It covers the 100-second Grange fixture at 1920×1080 by default, 1280×720 for quick reviews and 3840×2160 for older full-size renders. A passing render has one expected warning about the selected phone window during pit exit.
 
 ## Run the tests
 
@@ -19,6 +19,10 @@ The render check runs `newMain.py` in a temporary working directory. It needs a 
 ```bash
 python -m tests.check_render --video GX010055Final.mp4 --report ../audit/existing
 ```
+
+Use `--render --height 720` for the smaller dashboard. The default render check requires 1080p. For an existing video, the audit detects the layout from its dimensions unless you specify `--height`.
+
+HD checks sample the unobstructed road left of center in both videos. The full-size profile uses the original central crop. Map pixel measurements are normalized to a 360×360 reference square so the same motion limits apply to each size.
 
 By default the renderer probes NVENC with a real frame and falls back to libx264. With `--render --cpu`, a [test wrapper](cpu/ffmpeg) also allows GPU hosts to exercise the software path. It declines the hardware probe and forwards the actual render to FFmpeg.
 
@@ -85,7 +89,7 @@ The negative control first requires the clean video to pass. It then makes a tem
 
 ## What the checks establish
 
-- **Timing and media.** FFprobe checks stream counts, cadence, presentation timestamps and duration. The center road view is compared with the original and nearby frames up to 12 frames either side. This detects skips, repeats and offsets even when a road is visually similar for a short stretch.
+- **Timing and media.** FFprobe checks stream counts, cadence, presentation timestamps and duration. The road view is compared with the original and nearby frames up to 12 frames either side. This detects skips, repeats and offsets even when a road is visually similar for a short stretch.
 - **Telemetry.** The suite parses the Haltech export separately and reads the digits from encoded pixels. The compatibility reference fills blank channel rows linearly by row, then interpolates values at each frame time. Interpolating only the nonempty timestamps can give different values. It checks RPM, mph, throttle, gear, the tachometer and both vertical bars on each frame. Digital tolerances follow display rounding, within 0.5 rpm, 0.05 mph, 0.5 percentage points and exact gear. The bar tolerances allow 50 rpm and 0.65 percentage points for rasterization. Brake pressure uses the fixture's display scale with 40% headroom over its 99.7th percentile.
 - **Phone.** Lap resets occur around 21.241 and 86.722 s. The clock must agree to the nearest millisecond. The lateral, longitudinal and combined readings must agree within 0.005 g. Missing lateral data in the first 396 frames also makes the magnitude unavailable. The white ball must track measured axes within 0.08 g.
 - **Map.** A single north-up scale and translation are fitted to the white circuit using GPS lap 35. The red marker cannot influence that fit. The tests check one visible dot, a complete course, projected bounds, distance from the registered phone position, direction, jumps and sustained timing error. The position allowance is 8 m, about twice the reported phone accuracy. A persistent lead or lag over 140 ms must also exceed 1.4 pixels along the local direction of travel.
