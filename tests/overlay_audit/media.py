@@ -12,7 +12,7 @@ import cv2
 import numpy as np
 
 from .layout import LAYOUTS, Box
-from .reference import COUNT, FPS, TIMES
+from .reference import COUNT, FPS
 
 AUDIO_HZ = 8000
 BASE = ["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-threads", "6"]
@@ -79,7 +79,7 @@ class Frames:
     g_dot: np.ndarray
 
 
-def probe(path: Path, expected_height=None) -> dict:
+def probe(path: Path, expected_height=None, count=COUNT) -> dict:
     info = json.loads(
         sp.check_output(
             ["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", str(path)]
@@ -118,10 +118,11 @@ def probe(path: Path, expected_height=None) -> dict:
         )
     )["packets"]
     pts = sorted(float(pkt["pts_time"]) for pkt in packets if pkt["stream_index"] == v["index"])
-    if len(pts) != COUNT:
-        raise ValueError(f"Expected {COUNT} frame timestamps, found {len(pts)}")
-    if not np.allclose(pts, TIMES, rtol=0, atol=0.001):
-        raise ValueError(f"Irregular or shifted frame at {np.argmax(abs(TIMES - pts))}")
+    times = np.arange(count) / FPS
+    if len(pts) != count:
+        raise ValueError(f"Expected {count} frame timestamps, found {len(pts)}")
+    if not np.allclose(pts, times, rtol=0, atol=0.001):
+        raise ValueError(f"Irregular or shifted frame at {np.argmax(abs(times - pts))}")
     ap = [p for p in packets if p["stream_index"] == a["index"]]
     gaps = [
         float(y["pts_time"]) - float(x["pts_time"]) - float(x["duration_time"])
@@ -131,8 +132,8 @@ def probe(path: Path, expected_height=None) -> dict:
         raise ValueError("Audio presentation timestamps have gaps or overlaps")
     if (
         abs(float(a["start_time"])) > 0.010
-        or abs(float(a["duration"]) - COUNT / FPS) > 0.045
-        or abs(float(v["duration"]) - COUNT / FPS) > 0.002
+        or abs(float(a["duration"]) - count / FPS) > 0.045
+        or abs(float(v["duration"]) - count / FPS) > 0.002
     ):
         raise ValueError(
             f"Bad track timing. Video {v['duration']} s, audio starts at "
@@ -149,7 +150,7 @@ def probe(path: Path, expected_height=None) -> dict:
     }
 
 
-def pcm(path: Path) -> np.ndarray:
+def pcm(path: Path, count=COUNT) -> np.ndarray:
     data = sp.check_output(
         [
             *BASE,
@@ -167,12 +168,12 @@ def pcm(path: Path) -> np.ndarray:
         ]
     )
     result = np.frombuffer(data, "<f4")
-    if abs(len(result) / AUDIO_HZ - COUNT / FPS) > 0.05 or not np.isfinite(result).all():
+    if abs(len(result) / AUDIO_HZ - count / FPS) > 0.05 or not np.isfinite(result).all():
         raise ValueError(f"Expected 100 s of decoded audio. Found {len(result) / AUDIO_HZ:.3f} s.")
     return result
 
 
-def _frames(path, filters, shape):
+def _frames(path, filters, shape, count=COUNT):
     h, w = shape
     cmd = [
         *BASE,
@@ -194,17 +195,17 @@ def _frames(path, filters, shape):
     ]
     with tempfile.TemporaryFile() as errors, sp.Popen(cmd, stdout=sp.PIPE, stderr=errors) as proc:
         try:
-            for i in range(COUNT):
+            for i in range(count):
                 raw = proc.stdout.read(w * h * 3)
                 if len(raw) != w * h * 3:
                     errors.seek(0)
                     raise ValueError(
-                        f"Short decode at frame {i} of {COUNT}. "
+                        f"Short decode at frame {i} of {count}. "
                         + errors.read(1024).decode(errors="replace")
                     )
                 yield np.frombuffer(raw, np.uint8).reshape(h, w, 3)
             if proc.stdout.read(1):
-                raise ValueError(f"Unexpected video after frame {COUNT}")
+                raise ValueError(f"Unexpected video after frame {count}")
             if proc.wait(timeout=15) != 0:
                 errors.seek(0)
                 raise ValueError(errors.read(1024).decode(errors="replace"))
@@ -213,13 +214,13 @@ def _frames(path, filters, shape):
                 proc.kill()
 
 
-def source_scenes(path, height=2160):
+def source_scenes(path, height=2160, count=COUNT):
     # Compare the exact same region of the original 4K camera at every size.
     road = Box(*(value * 2160 // height for value in LAYOUTS[height].road))
     scene = road.crop() + "," + SCENE_SCALE
-    filters = ["-filter_threads", "1", "-vf", scene, "-frames:v", str(COUNT)]
+    filters = ["-filter_threads", "1", "-vf", scene, "-frames:v", str(count)]
     return np.stack([
-        cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) for frame in _frames(path, filters, (72, 192))
+        cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) for frame in _frames(path, filters, (72, 192), count)
     ])
 
 
@@ -312,12 +313,17 @@ def g_marker(panel, height=2160):
     _, radius, _, (x, y) = cv2.minMaxLoc(distance)
     if not 11 * ring / 77 <= radius <= 18 * ring / 77:
         return np.full(2, np.nan)
-    return np.array([x - reach, reach - y])  # x is lateral, y is positive upward
+    # The first peak in the distance transform is biased toward a top or
+    # left edge when compression erases pixels on the rim. Center on the
+    # solid interior of the ball, out of reach of the thinner axis and arc.
+    rows, cols = np.nonzero(distance > 0.45 * radius)
+    core = (cols - x) ** 2 + (rows - y) ** 2 <= radius ** 2
+    return np.array([cols[core].mean() - reach, reach - rows[core].mean()])
 
 
-def decode(path: Path, height=2160) -> Frames:
+def decode(path: Path, height=2160, count=COUNT) -> Frames:
     def empty(*shape):
-        return np.empty((COUNT, *shape), np.uint8)
+        return np.empty((count, *shape), np.uint8)
 
     def images(box):
         return empty(box.h, box.w)
@@ -325,19 +331,19 @@ def decode(path: Path, height=2160) -> Frames:
     layout = LAYOUTS[height]
     graph, shape, crop = _tiles(layout)
     filters = ["-filter_complex_threads", "1", "-filter_complex", graph, "-map", "[out]"]
-    dots = np.empty((COUNT, 2))
+    dots = np.empty((count, 2))
     readouts, lap = images(layout.readouts), images(layout.lap)
     green, brake = empty(layout.green.h), empty(layout.brake.h)
     tachometer = empty(560 if height == 720 else layout.tachometer.w)
     scene, support = empty(72, 192), np.zeros((360, 360), np.uint16)
-    counts = np.zeros(COUNT, int)
-    labels = np.zeros(COUNT, bool)
+    counts = np.zeros(count, int)
+    labels = np.zeros(count, bool)
     packed = empty(360 * 360 // 8)
-    red_counts = np.zeros(COUNT, int)
-    area = np.empty(COUNT, int)
+    red_counts = np.zeros(count, int)
+    area = np.empty(count, int)
     gear = images(layout.gear)
-    g_text, g_dot = images(layout.g_text), np.empty((COUNT, 2))
-    for i, tile in enumerate(_frames(path, filters, shape)):
+    g_text, g_dot = images(layout.g_text), np.empty((count, 2))
+    for i, tile in enumerate(_frames(path, filters, shape, count)):
         mini = tile[crop["minimap"]]
         if height == 2160:
             mini = mini[3:363, 3:363]
@@ -368,7 +374,7 @@ def decode(path: Path, height=2160) -> Frames:
         strip = tile[crop["tachometer"]]
         tachometer[i] = (strip[:, 1:-1] if height == 720 else strip).mean(axis=(0, 2))
         scene[i] = cv2.cvtColor(tile[crop["road"]], cv2.COLOR_BGR2GRAY)
-    track = support > COUNT * 0.55
+    track = support > count * 0.55
     return Frames(
         dots,
         readouts,

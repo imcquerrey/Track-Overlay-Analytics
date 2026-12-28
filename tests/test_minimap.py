@@ -15,7 +15,7 @@ from tests.overlay_audit.media import (
     read_marker,
 )
 from tests.overlay_audit.motion import check_map, motion_checks
-from tests.overlay_audit.reference import COUNT, FPS, TIMES, gps_conflict, reference
+from tests.overlay_audit.reference import COUNT, FPS, LEGACY_RC_ZERO, TIMES, gps_conflict, reference
 from tests.overlay_audit.results import Ledger
 
 
@@ -94,7 +94,8 @@ class DrivingTests(unittest.TestCase):
 class FullLapControls(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.ref = reference(Path(__file__).resolve().parents[1])
+        # Exercise the original stale-fix interval even after correcting the pairing.
+        cls.ref = reference(Path(__file__).resolve().parents[1], phone=LEGACY_RC_ZERO)
         course = cls.ref.course
         offset = 0.5 * (course.min(0) + course.max(0))
         cls.scale = 330 / np.max(np.ptp(course, axis=0))

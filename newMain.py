@@ -1,5 +1,10 @@
 import argparse
+import os
+from pathlib import Path
 import re
+import shutil
+import subprocess
+import tempfile
 import time
 import math
 import numpy as np
@@ -14,8 +19,7 @@ from track_overlay.drawing import (
 )
 from track_overlay.data_marks import load_data_marks
 from track_overlay.math_utils import (
-    _match_speed_window_fft, _next_pow2,
-    _project_point_to_polyline_windowed_m, _resample_interp, _zscore,
+    _project_point_to_polyline_windowed_m,
 )
 from track_overlay.minimap import build_minimap
 from track_overlay.racechrono import _load_racechrono_csv
@@ -26,40 +30,57 @@ from track_overlay.video_io import can_encode_frame, output_dimensions, probe_vi
 
 from track_overlay.settings import *
 
+alignment = None
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Render a track-day video with telemetry.")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--auto", nargs="+", metavar="INPUT",
+                      help="Match MP4s, Haltech and RaceChrono CSVs in these files or folders.")
+    mode.add_argument("--alignment", metavar="MATCH_JSON", help="Render a saved match.")
+    parser.add_argument("--output", "-o", help="New output directory for --auto (default: matched).")
+    parser.add_argument("--match-only", action="store_true",
+                        help="Write the matched CSVs and report without resampling video.")
     parser.add_argument("--height", choices=["720", "1080", "source"],
                         help="Maximum export height. Smaller recordings keep their size.")
     args = parser.parse_args()
     if args.height:
         OUTPUT_HEIGHT = None if args.height == "source" else int(args.height)
+    if args.auto:
+        from track_overlay.match import match_folder
+        try:
+            report = match_folder(args.auto, args.output or "matched",
+                                  render=not args.match_only, height=args.height)
+        except (ValueError, OSError) as exc:
+            parser.error(str(exc))
+        statuses = {entry["status"] for entry in report["clips"]}
+        raise SystemExit(1 if "error" in statuses else 2 if "review" in statuses else 0)
+    if args.output or args.match_only:
+        parser.error("--output and --match-only require --auto")
+    if args.alignment:
+        from track_overlay.match import load_alignment
+        try:
+            alignment, destination = load_alignment(args.alignment)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            parser.error(f"Invalid alignment: {exc}")
 
-results = load_data_marks("dataMarks.txt", NUMS)
-
-# --- Trim (SOURCE video time) ---
-# Leave VIDEO_TRIM_END_MMSS=None to render to end of the source file.
-VIDEO_TRIM_START_MMSS = results[NUM]['VIDEO_TRIM_START_S']  # mm:ss
-VIDEO_TRIM_END_MMSS = results[NUM]['VIDEO_TRIM_END_S']  # mm:ss or None
-
-
-VIDEO_TRIM_START_S = _mmss_to_s(VIDEO_TRIM_START_MMSS)
-VIDEO_TRIM_END_S = _mmss_to_s(VIDEO_TRIM_END_MMSS)
-
-# -------------------- Manual anchor sync -> MAIN_START_S --------------------
-VIDEO_SYNC_AT_MMSS = results[NUM]["VIDEO_SYNC_AT_MMSS"]
-LOG_SYNC_AT_MMSS = results[NUM]["LOG_SYNC_AT_MMSS"]
-SYNC_FINE_TUNE_MS = results[NUM]["SYNC_FINE_TUNE_MS"]
-
-_video_anchor_s = _mmss_or_ss_to_s(VIDEO_SYNC_AT_MMSS)
-_log_anchor_s = _mmss_or_ss_to_s(LOG_SYNC_AT_MMSS)
-
-MAIN_START_S = float(_log_anchor_s) - float(_video_anchor_s) - (float(SYNC_FINE_TUNE_MS) / 1000.0)
-print(
-    f"[SYNC] video anchor = {VIDEO_SYNC_AT_MMSS} | "
-    f"log anchor = {LOG_SYNC_AT_MMSS} | "
-    f"fine tune = {SYNC_FINE_TUNE_MS:+d} ms | "
-    f"MAIN_START = {_fmt_mmss_mmm(MAIN_START_S)}"
-)
+if alignment:
+    VIDEO_IN = alignment["video"]
+    CSV_IN = alignment["haltech"]
+    LAP_CSV_IN = alignment["racechrono"]
+    # Keep failed or interrupted encodes out of the completed overlay path.
+    staging = tempfile.TemporaryDirectory(prefix=".encoding-", dir=destination.parent)
+    VIDEO_OUT = str(Path(staging.name) / "overlay.mp4")
+    VIDEO_TRIM_START_S, VIDEO_TRIM_END_S = 0.0, None
+    MAIN_START_S = alignment["ecu_start_s"]
+    print(f"[AUTO] ECU at video start = {MAIN_START_S:.6f} s")
+else:
+    marks = load_data_marks("dataMarks.txt", NUMS)[NUM]
+    VIDEO_TRIM_START_S = _mmss_to_s(marks["VIDEO_TRIM_START_S"])
+    VIDEO_TRIM_END_S = _mmss_to_s(marks["VIDEO_TRIM_END_S"])
+    _video_anchor_s = _mmss_or_ss_to_s(marks["VIDEO_SYNC_AT_MMSS"])
+    _log_anchor_s = _mmss_or_ss_to_s(marks["LOG_SYNC_AT_MMSS"])
+    MAIN_START_S = _log_anchor_s - _video_anchor_s - marks["SYNC_FINE_TUNE_MS"] / 1000.0
+    print(f"[SYNC] MAIN_START = {_fmt_mmss_mmm(MAIN_START_S)}")
 
 
 FONT = cv2.FONT_HERSHEY_SIMPLEX
@@ -173,7 +194,9 @@ def draw_lap_panel(frame, lap_time_s, prev_lap_s, sess_best_s, split_s, lat_g, l
     lon = float(lon_g) if np.isfinite(lon_g) else 0.0
 
     # Display tuning (visual saturation)
-    G_RING_MAX = 1.80
+    # The phone can report more than 2 g. Use the same scale throughout the
+    # recording and preserve direction even when the vector reaches the ring.
+    G_RING_MAX = 3.0
 
     # Ring geometry
     inner_pad = S2(18)
@@ -195,8 +218,8 @@ def draw_lap_panel(frame, lap_time_s, prev_lap_s, sess_best_s, split_s, lat_g, l
     cv2.line(frame, (cx, cy - r), (cx, cy + r), (120, 120, 120), TH2(1), LINE_DRAW)
 
     # Vector + dot
-    gx = float(np.clip(lat, -G_RING_MAX, G_RING_MAX))
-    gy = float(np.clip(lon, -G_RING_MAX, G_RING_MAX))
+    factor = G_RING_MAX / max(G_RING_MAX, math.hypot(lat, lon))
+    gx, gy = lat * factor, lon * factor
     bx = int(round(cx + (gx / G_RING_MAX) * r))
     by = int(round(cy - (gy / G_RING_MAX) * r))
 
@@ -228,22 +251,22 @@ def draw_lap_panel(frame, lap_time_s, prev_lap_s, sess_best_s, split_s, lat_g, l
 # -------------------- Load CSV --------------------
 channels = []
 data_start = None
-with open(CSV_IN, "r", errors="ignore") as f:
+with open(CSV_IN, "r", encoding="utf-8-sig", errors="replace") as f:
     for idx, line in enumerate(f):
         if line.startswith("Channel :"):
             channels.append(line.split("Channel :", 1)[1].strip())
-        if re.match(r"^\d{2}:\d{2}:\d{2}\.\d{3},", line):
+        if re.match(r"^\d{2}:\d{2}:\d{2}\.\d+,", line):
             data_start = idx
             break
 
 names = ["Log Time"] + channels
-log_df = pd.read_csv(CSV_IN, skiprows=data_start, names=names, engine="python")
+log_df = pd.read_csv(CSV_IN, skiprows=data_start, names=names, low_memory=False, encoding_errors="replace")
 
 t_log = log_df["Log Time"].apply(time_to_seconds).to_numpy()
 valid = np.isfinite(t_log)
 log_df = log_df.loc[valid].copy()
 t_log = t_log[valid]
-order = np.argsort(t_log)
+order = np.argsort(t_log, kind="stable")
 log_df = log_df.iloc[order].reset_index(drop=True)
 t_log = t_log[order]
 # Normalize log time so the first sample is t=0.0s (Haltech logs often start at non-zero HH:MM:SS)
@@ -257,10 +280,10 @@ COL = {
     "rpm": pick(COLS, r"^RPM$"),
     "ign": pick(COLS, r"Ignition 1 Angle"),
     "knock": pick(COLS, r"Knock Sensor 1 Knock Count"),
-    "tps": pick(COLS, r"Throttle Position"),
+    "tps": pick(COLS, r"^Throttle Position$") or (None if alignment else pick(COLS, r"Throttle Position")),
     "brake": pick(COLS, r"Brake"),
     "map": pick(COLS, r"Manifold Pressure"),
-    "speed": pick(COLS, r"Vehicle Speed"),
+    "speed": pick(COLS, r"^Vehicle Speed$") or (None if alignment else pick(COLS, r"Vehicle Speed")),
     "gear": pick(COLS, r"^Gear$"),
     "wb1": pick(COLS, r"Wideband O2 1"),
     "wb2": pick(COLS, r"Wideband O2 2"),
@@ -281,7 +304,9 @@ COL = {
 }
 
 SCALE = {
-    "speed": detect_scale(log_df, COL.get("speed"), "speed"),
+    # Auto accepts the raw NSP profile: tenths of km/h and tenths of a
+    # percent, even during a slow session or one with no full throttle.
+    "speed": 10.0 if alignment else detect_scale(log_df, COL.get("speed"), "speed"),
     "kpa": detect_scale(log_df, COL.get("map"), "kpa"),
     "fuel_kpa": detect_scale(log_df, COL.get("fuel_p"), "kpa"),
     "fuel_kpa_exp": detect_scale(log_df, COL.get("fuel_p_exp"), "kpa"),
@@ -301,7 +326,7 @@ SCALE = {
         detect_scale(log_df, COL.get("t_rr"), "temp_k"),
     ),
     "lambda": detect_scale(log_df, COL.get("wb1"), "lambda"),
-    "tps": detect_scale(log_df, COL.get("tps"), "pct"),
+    "tps": 10.0 if alignment else detect_scale(log_df, COL.get("tps"), "pct"),
 }
 
 IGN_SCALE = 10.0 if (COL.get("ign") and float(np.nanmax(series_num(log_df, COL["ign"]))) > 100.0) else 1.0
@@ -503,9 +528,6 @@ if not cap.isOpened():
     raise SystemExit(f"Could not open {VIDEO_IN}. Put it in the same folder as this script.")
 
 # -------------------- Robustly probe fps/size when OpenCV lies (match source fps/res) --------------------
-import subprocess, shutil, os, json, math
-
-
 fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
 W = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
 H = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
@@ -538,6 +560,10 @@ if TEST_RENDER_FIRST_10S:
 
 # Apply trim: seek to VIDEO_TRIM_START_S and limit max_frames to VIDEO_TRIM_END_S
 video_duration_s = (total_frames / fps) if (total_frames > 0 and fps > 1e-6) else None
+if alignment and (not video_duration_s or abs(video_duration_s - alignment["duration_s"]) > 1 / fps):
+    raise SystemExit("The video timing no longer agrees with the saved match.")
+if not video_duration_s and VIDEO_TRIM_END_S is None:
+    raise SystemExit("No usable video duration. Set an explicit trim end or use a complete MP4.")
 
 trim_start_s = float(max(0.0, VIDEO_TRIM_START_S))
 trim_end_s = None if VIDEO_TRIM_END_S is None else float(max(trim_start_s, VIDEO_TRIM_END_S))
@@ -587,14 +613,14 @@ if trim_end_s is not None:
     max_frames = int(max(0.0, (trim_end_s - trim_start_s)) * fps)
 else:
     if video_duration_s is not None:
-        max_frames = int(max(0.0, (video_duration_s - trim_start_s)) * fps)
+        max_frames = total_frames if trim_start_s == 0 else int(max(0.0, video_duration_s - trim_start_s) * fps)
 
 # Re-apply test duration after trim
 if TEST_RENDER_FIRST_10S:
     max_frames = min(max_frames, int(TEST_DURATION_S * fps))
 
 # -------------------- Lap/G-force (RaceChrono) --------------------
-# We align the RaceChrono "day CSV" to the Haltech log by matching MPH shape (normalized cross-correlation).
+# We align the RaceChrono "day CSV" to the Haltech log by comparing speed and acceleration.
 # Then we sample lap_time + lateral/longitudinal g for the video window.
 RACECHRONO_MPS_TO_MPH = 2.2369362920544
 
@@ -1286,24 +1312,35 @@ VIDEO_DUR_S = (max_frames / fps) if (max_frames and fps) else 0.0
 t_main_start = MAIN_START_S
 t_main_end = t_main_start + VIDEO_DUR_S
 
-# Main speed (mph) in the exact video window (uniform resample)
-MAIN_FS = 5.0  # Hz (keep light; enough for matching)
-dt = 1.0 / MAIN_FS
-main_grid = np.arange(t_main_start, t_main_end, dt, dtype=np.float64)
-main_speed_mph = np.interp(
-    main_grid,
-    t_log,
-    (CACHE_SERIES["speed"] / SCALE["speed"]) * KPH_TO_MPH
-)
+if alignment:
+    # The automatic selection used the entire clip. Don't replace it with a
+    # second speed search over a shortened test render.
+    phone_start = alignment["phone_start_unix_s"]
+else:
+    # Use the whole selected drive for alignment even for a short test export.
+    # A global dot product can favor a faster lap later in the day.
+    from track_overlay.recordings import samples
+    from track_overlay.speed_alignment import speed_match
 
-# Lap speed for whole day (uniform grid)
-lap_grid = np.arange(lap_t[0], lap_t[-1], dt, dtype=np.float64)
-lap_speed_u = _resample_interp(lap_t, lap_speed, lap_grid)
+    phone_clock, phone_speed = samples(lap_t, lap_data["gps_speed_mps"])
+    ecu_clock, ecu_speed = samples(t_log, CACHE_SERIES["speed"] / SCALE["speed"] / 3.6)
+    search_duration = (trim_end_s if trim_end_s is not None else video_duration_s)
+    search_duration = search_duration - trim_start_s if search_duration else VIDEO_DUR_S
+    match = speed_match(ecu_clock, ecu_speed, t_main_start, search_duration, phone_clock, phone_speed)
+    if match.accepted:
+        phone_start = match.start_unix_s
+    else:
+        # A short crop may be all pit lane or contain several similar corners.
+        # Try to identify the same point using the surrounding ECU history.
+        full = speed_match(ecu_clock, ecu_speed, ecu_clock[0], ecu_clock[-1] - ecu_clock[0],
+                           phone_clock, phone_speed)
+        if not full.accepted or t_main_start < ecu_clock[0] or t_main_end > ecu_clock[-1] + 0.1:
+            raise SystemExit(f"Could not verify the RaceChrono window: {match.reason}. "
+                             "Check the input logs or use a longer recording.")
+        phone_start = full.start_unix_s + t_main_start - ecu_clock[0]
 
-# Find where main window fits into lap day
-idx0 = _match_speed_window_fft(lap_speed_u, main_speed_mph)
-lap_grid_start = float(lap_grid[idx0])
-LAP_SYNC_OFFSET = lap_grid_start - t_main_start  # unix = haltech_sample + offset (unknown tz but offset handles it)
+LAP_SYNC_OFFSET = phone_start - t_main_start
+print(f"[SYNC] Phone at video start = {phone_start:.6f} Unix seconds")
 
 # Precompute lap times (day best + session best)
 # Determine lap boundaries from lap_number changes (on the unix axis)
@@ -1474,7 +1511,7 @@ def lap_at_time(t_sample, t_out_s):
 
 # -------------------- Output (FFmpeg pipe; speed+size knobs) --------------------
 # Uses VIDEO_OUT set at the top of the file.
-FFMPEG_LOG = "ffmpeg_error.log"
+FFMPEG_LOG = str(Path(staging.name) / "ffmpeg_error.log") if alignment else "ffmpeg_error.log"
 
 # Choose encoder:
 #   "h264_nvenc" = fastest/most compatible
@@ -1551,6 +1588,10 @@ def _start_ffmpeg(encoder: str, log_f):
             "-map", "1:a:0?",
             "-shortest",
         ]
+
+    if alignment and not use_audio_filter:
+        # Preserve the last camera frame if the AAC stream is slightly shorter.
+        cmd += ["-af", "apad"]
 
     if TEST_RENDER_FIRST_10S:
         cmd += ["-t", str(TEST_DURATION_S)]
@@ -1630,7 +1671,7 @@ def _start_ffmpeg(encoder: str, log_f):
         return None
 
     # Audio: re-encode when filtered (required); otherwise you can still copy
-    if use_audio_filter or COMPRESS_OUTPUT:
+    if alignment or use_audio_filter or COMPRESS_OUTPUT:
         audio_bitrate = COMPRESS_AUDIO_BITRATE if COMPRESS_OUTPUT else "192k"
         cmd += ["-c:a", "aac", "-b:a", audio_bitrate]
     else:
@@ -1817,7 +1858,7 @@ while True:
         "clt": f"{clt:0.0f}F" if np.isfinite(clt) else "--",
         "oil": f"{oil:0.0f}F" if np.isfinite(oil) else "--",
         "iat": f"{iat:0.0f}F" if np.isfinite(iat) else "--",
-        "tps": f"{tps:0.0f}%",
+        "tps": f"{tps:0.0f}%" if np.isfinite(tps_raw) else "--",
         "fuel_psi": f"{fp_psig:0.1f} psi" if np.isfinite(fp_psig) else "--",
         "fuel_pct": fuel_pct,
         "wb": f"{wb1:0.2f}/{wb2:0.2f}" if np.isfinite(wb1) and np.isfinite(wb2) else "--",
@@ -2021,12 +2062,31 @@ except Exception:
     pass
 
 if rc != 0:
-    print("\nffmpeg failed. See ffmpeg_error.log for details.")
+    if alignment:
+        print(Path(FFMPEG_LOG).read_text(errors="replace")[-4000:])
+    else:
+        print("\nffmpeg failed. See ffmpeg_error.log for details.")
     raise SystemExit(1)
 
-if decoder_status or i == 0:
+if decoder_status or i == 0 or (alignment and i != max_frames):
     raise SystemExit(f"Video decoding failed after {i} frames (FFmpeg status {decoder_status}).")
 
+if alignment:
+    # No replacement even if another batch finished while we were rendering.
+    try:
+        os.link(VIDEO_OUT, destination)
+    except FileExistsError:
+        raise SystemExit(f"Refusing to overwrite {destination}")
+    except OSError:  # Volumes without hard-link support.
+        with open(VIDEO_OUT, "rb") as src, destination.open("xb") as dest:
+            try:
+                shutil.copyfileobj(src, dest, 1024 * 1024)
+            except BaseException:
+                dest.close()
+                destination.unlink(missing_ok=True)
+                raise
+    staging.cleanup()
+    VIDEO_OUT = str(destination)
 elapsed_total = time.time() - start_time
 print("\nRender complete (with audio).")
 print("Output written to:", VIDEO_OUT)

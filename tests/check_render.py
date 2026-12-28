@@ -63,6 +63,11 @@ def main(argv=None):
     mode = ap.add_mutually_exclusive_group(required=True)
     mode.add_argument("--video", type=Path, help="Existing full-length sample render")
     mode.add_argument("--render", action="store_true", help="Render in a temporary working directory")
+    profile = ap.add_mutually_exclusive_group()
+    profile.add_argument("--auto", action="store_true",
+                         help="Check an untrimmed sample overlay with adjacent match.json")
+    profile.add_argument("--legacy", action="store_true",
+                         help="Check an archived render from before the phone sync correction")
     ap.add_argument("--session", choices=["GX010055", "GX010056"], default="GX010055")
     ap.add_argument("--cpu", action="store_true", help="Exercise the software encoder with --render")
     ap.add_argument("--height", choices=["720", "1080", "source"],
@@ -74,6 +79,8 @@ def main(argv=None):
         "--report", required=True, type=Path, help="Output directory for JSON, plain text and CSV"
     )
     args = ap.parse_args(argv)
+    if args.render and (args.auto or args.legacy):
+        ap.error("--auto and --legacy require --video")
     if (args.cpu or args.save_video) and not args.render:
         ap.error("--cpu and --save-video are render options")
     if args.render and args.session != "GX010055":
@@ -99,7 +106,8 @@ def main(argv=None):
             expected_height = {"source": 2160, "1080": 1080, "720": 720}.get(args.height)
             if args.render and expected_height is None:
                 expected_height = 1080
-            verify(log, ROOT, video, args.session, expected_height=expected_height)
+            verify(log, ROOT, video, args.session, expected_height=expected_height,
+                   auto=args.auto, legacy=args.legacy)
     except (
         OSError,
         ValueError,

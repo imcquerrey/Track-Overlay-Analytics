@@ -12,10 +12,14 @@ import pandas as pd
 FPS = 30000 / 1001
 COUNT = 2997
 TIMES = np.arange(COUNT) / FPS
+FULL_COUNT = 2998  # The untrimmed MP4 has one more frame than the manual 100 s cut.
 # The fixture is the full 100 s trimmed session. Keep the source anchors outside
 # the renderer's configuration so a shared offset mistake cannot pass the test.
 ECU_ZERO = 244.560 - 20.400 - 0.900
-RC_ZERO = 1766268925.2540438
+RC_ZERO = 1766252300.670104
+# The old full-day correlation selected a different stint. Keep it as a
+# negative control for stale fixes, and for auditing pre-matching exports.
+LEGACY_RC_ZERO = 1766268925.2540438
 SESSION = "session_20251220_093244_grange_v3.csv"
 DIGESTS = {
     "GX010055.mp4": "9e5240ce974e03e93a4fa396aea83d8f42cf8c9056465a7631aaaa84b21e2e9e",
@@ -119,37 +123,41 @@ def gps_conflict(mph, mps, xy):
     return bad | ((reported > 0.65) & (ground < np.minimum(1.0, 0.60 * reported)))
 
 
-def reference(root: Path, session="GX010055") -> Reference:
+def reference(root: Path, session="GX010055", *, ecu=ECU_ZERO, phone=RC_ZERO, count=COUNT) -> Reference:
     check_inputs(root, session)
-    rpm, mph, throttle, gear, brake = haltech(root / (session + ".csv"), ECU_ZERO + TIMES)
+    times = np.arange(count) / FPS
+    rpm, mph, throttle, gear, brake = haltech(root / (session + ".csv"), ecu + times)
     # Read RaceChrono v3's actual GPS speed column, not the duplicate calculated
     # channel. Retain a second on either side to check for gaps at clip edges.
     frame = pd.read_csv(
         root / SESSION, skiprows=12, header=None, usecols=[0, 2, 10, 11, 13, 16, 18], dtype=float
     )
-    frame = frame.loc[frame[0].between(RC_ZERO - 1, RC_ZERO + 101)]
+    frame = frame.loc[frame[0].between(phone - 1, phone + 101)]
+    # At the start line RaceChrono records a second sample at the same
+    # timestamp with the new lap number. Use that row for the clock.
+    frame = frame.loc[~frame[0].duplicated(keep="last")]
     clock, lap, latitude, longitude, speed, lat_g, lon_g = frame.to_numpy().T
-    clock -= RC_ZERO
+    clock -= phone
     if (
         len(clock) < 2
         or np.any(np.diff(clock) <= 0)
         or clock[0] > 0
-        or clock[-1] < TIMES[-1]
+        or clock[-1] < times[-1]
         or np.max(np.diff(clock)) > 0.25
     ):
         raise ValueError("RaceChrono reference has discontinuous or insufficient time coverage")
     local = np.column_stack(
         ((longitude + 117.17) * 111320 * np.cos(np.deg2rad(34.62)), (34.62 - latitude) * 111320)
     )
-    xy = np.column_stack([np.interp(TIMES, clock, axis) for axis in local.T])
-    mps = np.interp(TIMES, clock, speed)
-    course = local[lap == 35]
-    resets = clock[1:][np.diff(lap) > 0]
+    xy = np.column_stack([np.interp(times, clock, axis) for axis in local.T])
+    mps = np.interp(times, clock, speed)
+    course = local[lap == (35 if phone == LEGACY_RC_ZERO else 1)]
+    resets = clock[1:][np.diff(np.nan_to_num(lap, nan=0)) > 0]
     corr = np.corrcoef(mps, mph)[0, 1]
     if not np.isfinite(corr) or corr < 0.93 or len(course) < 600 or len(resets) != 2:
         raise ValueError(f"Cannot verify RaceChrono segment (speed correlation {corr:.3f})")
-    lateral, longitudinal = (np.interp(TIMES, clock, axis) for axis in (lat_g, lon_g))
-    if not np.isfinite(longitudinal).all() or (not np.isfinite(lateral[TIMES > 16]).all()):
+    lateral, longitudinal = (np.interp(times, clock, axis) for axis in (lat_g, lon_g))
+    if not np.isfinite(longitudinal).all() or (not np.isfinite(lateral[times > 16]).all()):
         raise ValueError("Unexpected missing RaceChrono accelerations after pit exit")
     return Reference(
         rpm,

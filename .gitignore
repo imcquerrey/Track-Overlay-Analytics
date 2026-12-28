@@ -4,3 +4,5 @@ __pycache__/
 venv/
 ffmpeg_error.log
 *Final.mp4
+matched/
+**/overlay.mp4

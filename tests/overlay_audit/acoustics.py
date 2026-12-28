@@ -5,7 +5,7 @@ import numpy as np
 from numpy.lib.stride_tricks import sliding_window_view
 
 from .media import AUDIO_HZ
-from .reference import TIMES
+from .reference import FPS
 from .results import Ledger, runs
 
 
@@ -62,6 +62,7 @@ def engine_lags(samples, indicated_rpm):
     The positions of the peaks in *sound* are independent of the CSV timestamps.
     Return the best signed offset and contrast over distant wrong offsets.
     """
+    times = np.arange(len(indicated_rpm)) / FPS
     seconds, magnitude = _spectrum(samples, 1600, 400, 4000)
     values = np.log(magnitude[:, :650] + 1e-4)
     narrow = cv2.GaussianBlur(values, (13, 1), 1.4)
@@ -72,7 +73,7 @@ def engine_lags(samples, indicated_rpm):
     result = []
     for start in (0, 25, 50, 75):
         where = np.flatnonzero((seconds >= start + 0.65) & (seconds < start + 24.35))
-        rpm = np.interp(seconds[where] + offsets[:, None], TIMES, indicated_rpm)
+        rpm = np.interp(seconds[where] + offsets[:, None], times, indicated_rpm)
         strengths = np.zeros_like(rpm)
         # Peaks found independently in the original engine audio.
         for order in (1.5, 3.0, 4.5, 6.0, 7.5, 9.0):
@@ -93,9 +94,10 @@ def lift_events(samples, ref, shown):
     change point in the measured 4.5 order band. Wind noise and gear changes make
     absolute throttle percentage from raw loudness alone unreliable.
     """
+    times = np.arange(len(ref.rpm)) / FPS
     t, mag = _spectrum(samples, 800, 80, 1600)
     hz = 5 * np.arange(mag.shape[1])
-    frequency = np.interp(t, TIMES, ref.rpm) * 4.5 / 60
+    frequency = np.interp(t, times, ref.rpm) * 4.5 / 60
     mag[np.abs(frequency[:, None] - hz) >= 20] = 0
     energy = 10 * np.log10(1e-10 + (mag * mag).sum(1))
     # A falling half-throttle crossing bracketed by full load and closed throttle.
@@ -103,16 +105,16 @@ def lift_events(samples, ref, shown):
     cuts = np.flatnonzero(full[:-1] & ~full[1:]) + 1
     result = []
     for i in cuts:
-        if i < 9 or i + 6 >= len(TIMES) or ref.throttle[i - 9] <= 80 or ref.throttle[i + 6] >= 12:
+        if i < 9 or i + 6 >= len(times) or ref.throttle[i - 9] <= 80 or ref.throttle[i + 6] >= 12:
             continue
-        when = TIMES[i]
+        when = times[i]
         window = np.flatnonzero(abs(t - when) < 0.22)
         falls = np.array([energy[j - 16 : j].mean() - energy[j : j + 16].mean() for j in window])
         peak = int(falls.argmax())
         sound = float(t[window[peak]])
         visual = np.flatnonzero((shown[:-1] >= 50) & (shown[1:] < 50)) + 1
-        visual = visual[abs(TIMES[visual] - when) <= 0.25]
-        crossing = float(TIMES[visual[0]]) if len(visual) == 1 else None
+        visual = visual[abs(times[visual] - when) <= 0.25]
+        crossing = float(times[visual[0]]) if len(visual) == 1 else None
         ok = (
             crossing is not None
             and abs(crossing - sound) <= 0.12
@@ -134,7 +136,8 @@ def lift_events(samples, ref, shown):
 
 def order_levels(samples, rpm):
     """Measure the 1.5 and 4.5 order tones in a 100 ms window about each frame."""
-    pos = np.rint(TIMES * AUDIO_HZ).astype(int)
+    times = np.arange(len(rpm)) / FPS
+    pos = np.rint(times * AUDIO_HZ).astype(int)
     windows = sliding_window_view(np.pad(samples, (400, 800)), 800)[pos]
     spectrum = np.abs(np.fft.rfft(windows * np.hanning(800), n=1600)) ** 2
     hz = 5 * np.arange(spectrum.shape[1])
@@ -152,6 +155,7 @@ def check_load(log, source, output, ref, rpm, tps):
     Calibrate on the source's low-TPS intervals and require positive separation
     in each *visible* full-load run. A muted signal has no valid tone ratio.
     """
+    times = np.arange(len(rpm)) / FPS
     src_low, src_high = order_levels(source, ref.rpm)
     low, high = order_levels(output, rpm)
     coast = []
@@ -181,8 +185,8 @@ def check_load(log, source, output, ref, rpm, tps):
         separation = np.median(contrast[i:j])
         events.append(
             {
-                "start_s": TIMES[i],
-                "end_s": TIMES[j - 1],
+                "start_s": times[i],
+                "end_s": times[j - 1],
                 "contrast_db": separation,
                 "ok": bool(separation >= 3 and not muted[i:j].any()),
             }

@@ -6,7 +6,7 @@ from pathlib import Path
 
 import numpy as np
 
-from tests.overlay_audit.reference import FPS, TIMES, check_inputs, reference
+from tests.overlay_audit.reference import FPS, LEGACY_RC_ZERO, TIMES, check_inputs, reference
 from tests.overlay_audit.results import runs
 from track_overlay.data_marks import load_data_marks
 from track_overlay.video_io import can_encode_frame, probe_video_props
@@ -45,17 +45,27 @@ class SampleTests(unittest.TestCase):
         )
 
     def test_sample_has_one_full_flying_lap(self):
-        np.testing.assert_allclose(self.ref.laps, [21.241, 86.722], atol=0.001)
-        self.assertGreater(np.corrcoef(self.ref.gps_mps, self.ref.mph)[0, 1], 0.95)
+        np.testing.assert_allclose(self.ref.laps, [20.280, 87.113], atol=0.001)
+        self.assertGreater(np.corrcoef(self.ref.gps_mps, self.ref.mph)[0, 1], 0.99)
 
-    def test_pit_conflict_is_not_a_confirmed_stop(self):
-        self.assertEqual(runs(self.ref.unavailable), [(32, 355)])
+    def test_pit_exit_is_corroborated_by_both_logs(self):
+        self.assertFalse(self.ref.unavailable.any())
+        path = self.ref.gps_xy[TIMES <= 10]
+        ground = np.linalg.norm(np.diff(path, axis=0), axis=1).sum()
+        wheel = self.ref.mph[TIMES <= 10].sum() * 0.44704 / FPS
+        self.assertAlmostEqual(ground, 32, delta=1)
+        self.assertAlmostEqual(wheel, ground, delta=3)
+
+    def test_different_stint_reproduces_the_previous_pit_conflict(self):
+        old = reference(ROOT, phone=LEGACY_RC_ZERO)
+        self.assertEqual(runs(old.unavailable), [(32, 355)])
         i = np.argmin(abs(TIMES - 4))
         self.assertGreater(self.ref.mph[i], 9.0)
-        self.assertEqual(self.ref.gps_mps[i], 0.0)
+        self.assertEqual(old.gps_mps[i], 0.0)
+        self.assertGreater(self.ref.gps_mps[i], 4.0)
 
     def test_accelerations_and_gear_shifts_have_known_coverage(self):
-        self.assertEqual(runs(np.isnan(self.ref.lateral_g)), [(0, 396)])
+        self.assertEqual(runs(np.isnan(self.ref.lateral_g)), [(0, 54)])
         self.assertTrue(np.isfinite(self.ref.longitudinal_g).all())
         changes = np.flatnonzero(np.diff(self.ref.gear)) + 1
         np.testing.assert_allclose(TIMES[changes], [1.602, 17.084, 86.053, 89.489], atol=0.001)

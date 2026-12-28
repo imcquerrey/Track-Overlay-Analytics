@@ -1,51 +1,6 @@
-"""Signal synchronization and minimap projection mathematics."""
+"""Projection mathematics for the virtual splits."""
 
 import numpy as np
-
-
-def _next_pow2(n):
-    p = 1
-    while p < n:
-        p <<= 1
-    return p
-
-
-def _zscore(x):
-    x = np.asarray(x, dtype=np.float64)
-    m = float(np.nanmean(x))
-    s = float(np.nanstd(x))
-    if not np.isfinite(s) or s < 1e-9:
-        return x * 0.0
-    return (x - m) / s
-
-
-def _resample_interp(t_src, y_src, t_dst):
-    # np.interp requires increasing t
-    return np.interp(t_dst, t_src, y_src, left=y_src[0], right=y_src[-1])
-
-
-def _match_speed_window_fft(speed_big, speed_small):
-    # Returns best start index in speed_big where speed_small matches.
-    a = _zscore(speed_big)
-    b = _zscore(speed_small)
-    n = len(b)
-    m = len(a)
-    if n < 10 or m < n + 10:
-        return 0
-
-    # Convolution for sliding dot product: dot(i) = sum a[i:i+n] * b
-    # Use FFT of a and reversed(b)
-    size = _next_pow2(m + n - 1)
-    fa = np.fft.rfft(a, size)
-    fb = np.fft.rfft(b[::-1], size)
-    conv = np.fft.irfft(fa * fb, size)
-
-    # valid i corresponds to conv[i + n - 1]
-    dots = conv[(n - 1):(m)]
-    # Only keep valid starts: i in [0, m-n]
-    dots = dots[: (m - n + 1)]
-    i0 = int(np.argmax(dots))
-    return i0
 
 
 def _project_point_to_polyline_windowed_m(p_m, poly_m, seg_hint=None, window=120):

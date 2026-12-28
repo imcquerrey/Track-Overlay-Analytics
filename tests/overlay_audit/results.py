@@ -6,7 +6,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .reference import COUNT, FPS, TIMES
+from .reference import FPS
 
 
 def runs(mask):
@@ -78,9 +78,9 @@ class Ledger:
             with (folder / "frames.csv").open("w", newline="") as f:
                 writer = csv.writer(f)
                 writer.writerow(["frame", "time_s", *self.columns])
-                for i in range(COUNT):
+                for i in range(len(next(iter(self.columns.values())))):
                     writer.writerow(
-                        [i, f"{TIMES[i]:.6f}", *(_value(values[i]) for values in self.columns.values())]
+                        [i, f"{i / FPS:.6f}", *(_value(values[i]) for values in self.columns.values())]
                     )
         elif (folder / "frames.csv").exists():
             (folder / "frames.csv").write_text("frame,time_s\n")

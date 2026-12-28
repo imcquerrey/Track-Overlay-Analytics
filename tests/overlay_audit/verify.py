@@ -1,5 +1,6 @@
 """End-to-end assertions for the bundled drive, based solely on public artifacts."""
 
+import json
 import subprocess as sp
 from pathlib import Path
 
@@ -11,7 +12,9 @@ from .acoustics import check_audio
 from .display import accelerations, bars, dashboard, gear_number, read_lap, vertical_bar
 from .layout import LAYOUTS
 from .motion import check_map
-from .reference import COUNT, ECU_ZERO, RC_ZERO, TIMES, Reference, digest, reference
+from .reference import (
+    COUNT, ECU_ZERO, FPS, FULL_COUNT, LEGACY_RC_ZERO, RC_ZERO, Reference, digest, reference,
+)
 from .results import Ledger
 
 
@@ -62,7 +65,8 @@ def compare_scenes(log, actual, source):
 
 def check_clock(log, images, laps, height=2160):
     seconds, residual = read_lap(images, height)
-    elapsed = TIMES - np.r_[0.0, laps][np.searchsorted(laps, TIMES, side="right")]
+    times = np.arange(len(images)) / FPS
+    elapsed = times - np.r_[0.0, laps][np.searchsorted(laps, times, side="right")]
     error = abs(seconds - elapsed)
     log.columns.update(shown_lap_s=seconds, rc_lap_s=elapsed)
     log.mask(
@@ -78,7 +82,7 @@ def check_clock(log, images, laps, height=2160):
     )
 
 
-def check_g_force(log, frames, ref, height=2160):
+def check_g_force(log, frames, ref, height=2160, ring_g=3.0):
     """Missing lateral data must be marked, while real readings match the phone."""
     observations = accelerations(frames.g_text, height)
     total = np.hypot(ref.lateral_g, ref.longitudinal_g)
@@ -102,9 +106,9 @@ def check_g_force(log, frames, ref, height=2160):
                 "peak_error_g": np.max(delta[np.isfinite(delta)], initial=0.0),
             },
         )
-    # The outer ring indicates 1.8 g. Ignore the unmeasured axis and
+    # The outer ring indicates 3 g (1.8 for archived videos). Ignore the unmeasured axis and
     # require a readable ball on all frames. Compression may shift its center.
-    shown = frames.g_dot * 1.8 / LAYOUTS[height].ring[2]
+    shown = frames.g_dot * ring_g / LAYOUTS[height].ring[2]
     reference_g = np.column_stack((ref.lateral_g, ref.longitudinal_g))
     error = np.linalg.norm(np.where(np.isfinite(reference_g), shown - reference_g, 0.0), axis=1)
     log.mask(
@@ -115,7 +119,7 @@ def check_g_force(log, frames, ref, height=2160):
     )
 
 
-def check_dashboard(log, frames, ref: Reference, height=2160):
+def check_dashboard(log, frames, ref: Reference, height=2160, ring_g=3.0):
     decoded = dashboard(frames.readouts, height)
     decoded["gear"] = gear_number(frames.gear, height)
     readings = {name: pair[0] for name, pair in decoded.items()}
@@ -137,13 +141,13 @@ def check_dashboard(log, frames, ref: Reference, height=2160):
         }
         if bad.any():
             j = np.flatnonzero(bad)[0]
-            detail.update(first_expected=expected[j], first_observed=values[j], first_s=TIMES[j])
+            detail.update(first_expected=expected[j], first_observed=values[j], first_s=j / FPS)
         if name in decoded:
             detail["max_glyph_residual"] = decoded[name][1].max()
             log.columns["ecu_" + name] = expected
         log.columns["shown_" + name] = values
         log.mask(
-            "hud." + name, bad, f"All {COUNT} frames within {tolerance:g} {units} of Haltech", detail
+            "hud." + name, bad, f"All {len(values)} frames within {tolerance:g} {units} of Haltech", detail
         )
     # A specific, easily interpreted alarm for throttle polarity mistakes.
     closed, loaded = ref.throttle < 8.0, ref.throttle > 85.0
@@ -157,29 +161,44 @@ def check_dashboard(log, frames, ref: Reference, height=2160):
         {"low_frames": closed.sum(), "high_frames": loaded.sum()},
     )
     check_clock(log, frames.lap, ref.laps, height)
-    check_g_force(log, frames, ref, height)
+    check_g_force(log, frames, ref, height, ring_g)
     return readings
 
 
-def verify(log: Ledger, root: Path, video: Path, session: str, expected_height=None):
+def verify(log: Ledger, root: Path, video: Path, session: str, expected_height=None, *,
+           auto=False, legacy=False):
     """Keep observations and expected data separate throughout decoding."""
     source = root / (session + ".mp4")
+    count = FULL_COUNT if auto else COUNT
+    ecu, phone = ECU_ZERO, LEGACY_RC_ZERO if legacy else RC_ZERO
+    if auto:
+        # Check the decision independently before using the precise reported
+        # phase to compare the rendered pixels with raw telemetry.
+        match = json.loads(video.with_name("match.json").read_text(encoding="utf-8"))
+        ecu, phone = float(match["ecu_start_s"]), float(match["phone_start_unix_s"])
+        if not (abs(ecu - ECU_ZERO) <= 0.12 and
+                abs((phone - RC_ZERO) - (ecu - ECU_ZERO)) <= 0.25 and
+                abs(float(match["duration_s"]) - count / FPS) <= 0.002):
+            raise ValueError("The reported match disagrees with the calibrated recording")
+        log.check("sync.recording", True, "Engine within 120 ms, phone within 250 ms of ECU",
+                  {"ecu_shift_s": ecu - ECU_ZERO, "phone_shift_s": phone - RC_ZERO})
     log.info.update(
-        output=video.name, source=source.name, ecu_start_s=ECU_ZERO, phone_start_unix=RC_ZERO
+        output=video.name, source=source.name, ecu_start_s=ecu, phone_start_unix=phone
     )
     log.info["output_sha256"] = digest(video)
-    ref = reference(root, session)
+    ref = reference(root, session, ecu=ecu, phone=phone, count=count)
     size = f"{expected_height}p" if expected_height else "720p, 1080p or 2160p"
     expected = f"100 s, one camera ({size}) and one audio stream, continuous PTS"
     try:
-        header = media.probe(video, expected_height)
+        header = media.probe(video, expected_height, count)
     except (ValueError, LookupError, sp.CalledProcessError, ZeroDivisionError) as exc:
         log.check("media.container", False, expected, str(exc))
         raise
     log.check("media.container", True, expected, header)
     height = header["resolution"][1]
-    frames = media.decode(video, height)
-    compare_scenes(log, frames.scene, media.source_scenes(source, height))
-    readings = check_dashboard(log, frames, ref, height)
+    frames = media.decode(video, height, count)
+    compare_scenes(log, frames.scene, media.source_scenes(source, height, count))
+    readings = check_dashboard(log, frames, ref, height, 1.8 if legacy else 3.0)
     check_map(log, frames, ref)
-    check_audio(log, media.pcm(source), media.pcm(video), ref, readings["rpm"], readings["throttle"])
+    check_audio(log, media.pcm(source, count), media.pcm(video, count),
+                ref, readings["rpm"], readings["throttle"])

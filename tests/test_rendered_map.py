@@ -54,6 +54,18 @@ class RenderedMapTests(unittest.TestCase):
         x, y = np.rint(m.markers[0]).astype(int)
         self.assertLess(int(m.background[y, x, 0]), 50)
 
+    def test_first_timed_lap_does_not_draw_the_approach_as_part_of_the_track(self):
+        t = np.arange(0, 21.1, 0.1)
+        east = np.interp(t, [0, 1, 9, 11, 19, 21], [-8, 0, 64, 64, 0, 0])
+        south = np.interp(t, [0, 1, 9, 11, 19, 21], [0, 0, 0, 16, 16, 0])
+        laps = np.where(t < 1, np.nan, np.where(t < 21, 1, 2))
+        view = drive(t, east, south, laps=laps, phone=8, ecu=8)
+        self.assertTrue(np.isfinite(view.markers).all())
+        x, y = np.rint(view.markers[0]).astype(int)
+        self.assertLess(int(view.background[y, x, 0]), 50)
+        x, y = np.rint(view.markers[90]).astype(int)
+        self.assertGreater(int(view.background[y, x, 0]), 200)
+
     def test_true_stop_then_wheel_motion_on_stale_fix_then_recovery(self):
         t = np.arange(51) / 10
         m = drive(t, np.maximum(0, t - 3) * 10, ecu=np.where(t < 1, 0, 10))
@@ -91,6 +103,16 @@ class RenderedMapTests(unittest.TestCase):
         self.assertTrue((np.diff(m.markers[:21, 0]) > 0).all())
         self.assertTrue((np.diff(m.markers[20:, 0]) < 0).all())
         np.testing.assert_allclose(m.markers[0], m.markers[-1])
+
+    def test_calculated_rows_between_receiver_samples_are_not_position_losses(self):
+        t = np.arange(41) / 10
+        live = (np.arange(41) % 5 == 0) & ((t <= 1) | (t >= 3))
+        m = drive(t, np.where(live, 9 * t, np.nan), south=np.where(live, 0, np.nan),
+                  phone=np.where(live, 9, np.nan), ecu=9)
+        self.assertTrue(np.isfinite(m.markers[:11]).all())
+        self.assertTrue(np.all(np.diff(m.markers[:11, 0]) > 0))
+        self.assertTrue(np.isnan(m.markers[11:30]).all())
+        self.assertTrue(np.isfinite(m.markers[30:]).all())
 
     def test_discontinuous_fixes_do_not_draw_a_shortcut(self):
         m = drive([0, 1, 4, 5], [0, 10, 70, 80], frames=np.arange(11) / 2)

@@ -68,7 +68,9 @@ def _fixes(t, xy, gps_mps, frame_t, ecu_mps):
 
 def _course(t, xy, laps, connected, start, end):
     """Prefer one uninterrupted, closed lap in the clip, retaining slow corners."""
-    changes = np.flatnonzero(np.diff(laps) == 1) + 1
+    # RaceChrono leaves the lap number blank before the first crossing.
+    starts_first = ~np.isfinite(laps[:-1]) & (laps[1:] == 1)
+    changes = np.flatnonzero((np.diff(laps) == 1) | starts_first) + 1
     candidates = []
     for a, b in itertools.pairwise(changes):
         if t[a] > end or t[b] < start or not np.all(connected[a:b]):
@@ -170,7 +172,12 @@ def build_minimap(data, frame_t, ecu_mps, scale):
     # The day log may span many sessions. Include one lap's context on
     # either side, using the same ten-minute limit as the lap timer.
     clock = data["t_unix"]
-    indices = np.flatnonzero((clock >= frame_t[0] - 600) & (clock <= frame_t[-1] + 600))
+    # RaceChrono can export calculated channels more often than GPS fixes.
+    # A row with no receiver channels is not a failed fix. Retain incomplete
+    # receiver rows so invalid coordinates still break the path.
+    receiver = (np.isfinite(data["gps_lat"]) | np.isfinite(data["gps_lon"]) |
+                np.isfinite(data["gps_speed_mps"]))
+    indices = np.flatnonzero(receiver & (clock >= frame_t[0] - 600) & (clock <= frame_t[-1] + 600))
     indices = indices[np.argsort(clock[indices], kind="stable")]
     if len(indices) > 1:
         indices = indices[np.r_[np.diff(clock[indices]) > 0, True]]
